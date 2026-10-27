@@ -1,0 +1,74 @@
+"""Task run records.
+
+A TaskRun is both the queue message and the run history record, so every
+backend has to serialize it - even the local one.
+"""
+
+import json
+import uuid
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from enum import StrEnum
+
+
+class Status(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class TaskRun:
+    """One run of a task."""
+
+    run_id: str
+    pool: str
+    task: str
+    status: Status
+    scheduled_for: datetime
+    queued_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    error: str | None = None
+
+    @classmethod
+    def new(cls, pool: str, task: str, scheduled_for: datetime) -> "TaskRun":
+        """A freshly queued run. uuid7 ids sort by creation time."""
+        return cls(
+            run_id=str(uuid.uuid7()),
+            pool=pool,
+            task=task,
+            status=Status.QUEUED,
+            scheduled_for=scheduled_for,
+            queued_at=utcnow(),
+        )
+
+    def started(self) -> "TaskRun":
+        return replace(self, status=Status.RUNNING, started_at=utcnow())
+
+    def succeeded(self) -> "TaskRun":
+        return replace(self, status=Status.SUCCEEDED, finished_at=utcnow())
+
+    def failed(self, error: str) -> "TaskRun":
+        return replace(self, status=Status.FAILED, finished_at=utcnow(), error=error)
+
+    def to_json(self) -> str:
+        data = asdict(self)
+        for key, value in data.items():
+            if isinstance(value, datetime):
+                data[key] = value.isoformat()
+        return json.dumps(data)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "TaskRun":
+        data = json.loads(raw)
+        data["status"] = Status(data["status"])
+        for key in ("scheduled_for", "queued_at", "started_at", "finished_at"):
+            if data[key] is not None:
+                data[key] = datetime.fromisoformat(data[key])
+        return cls(**data)
