@@ -1,3 +1,4 @@
+import os
 import threading
 from dataclasses import dataclass
 from functools import cached_property
@@ -5,10 +6,11 @@ from pathlib import Path
 
 import click
 
-from ezup import Pool
-from ezup._backend.abc import Backend
+from ezup import Pool, TaskRun
+from ezup._backend.abc import Backend, BackendError
 from ezup._config import configured_app, find_project_root, load_app
 from ezup._images import ImageError
+from ezup._runs import utcnow
 from ezup._scheduler import Scheduler
 from ezup._worker import Worker
 
@@ -23,8 +25,11 @@ class Project:
     @cached_property
     def backend(self) -> Backend:
         # Created on first use: deploying doesn't need one, and the aws backend
-        # only exists inside a deployment
-        return make_backend(self.backend_name, self.root)
+        # needs the deployment to exist
+        try:
+            return make_backend(self.backend_name, self.root)
+        except BackendError as e:
+            raise click.ClickException(str(e)) from e
 
     def pool(self, name: str) -> Pool:
         for pool in self.pools:
@@ -37,7 +42,10 @@ def make_backend(name: str, root: Path) -> Backend:
     if name == "aws":
         from ezup._backend.aws import AWSBackend
 
-        return AWSBackend.from_env()
+        # Deployed containers are told their stack; anywhere else, look it up
+        if "EZUP_STACK" in os.environ:
+            return AWSBackend.from_env()
+        return AWSBackend.from_stack(root)
     from ezup._backend.local import LocalBackend
 
     return LocalBackend(root / ".ezup")
@@ -71,33 +79,51 @@ def cli(ctx: click.Context, app: str | None, backend: str):
 
 
 @cli.command()
+@click.option(
+    "--pool", "pool_names", multiple=True, help="Only run workers for this pool. Repeatable."
+)
+@click.option("--with-scheduler", is_flag=True, help="Also enqueue runs as they come due.")
 @click.pass_obj
-def run(project: Project):
-    """Run the scheduler and a worker for every pool in this process."""
-    for pool in project.pools:
-        worker = Worker(project.backend, pool)
-        threading.Thread(target=worker.loop, daemon=True).start()
-    Scheduler(project.backend, project.pools).loop()
+def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
+    """Run a worker for every pool in this process, and optionally the scheduler."""
+    if with_scheduler and project.backend_name != "local":
+        # Deployments schedule on their own, and a second scheduler would queue runs twice
+        raise click.UsageError("--with-scheduler only works with the local backend.")
+    pools = [project.pool(name) for name in pool_names] if pool_names else project.pools
+    loops = [Worker(project.backend, pool).loop for pool in pools]
+    if with_scheduler:
+        loops.append(Scheduler(project.backend, project.pools).loop)
+    if not loops:
+        raise click.UsageError(f"App {project.app!r} defines no pools.")
+    *background, main = loops
+    for loop in background:
+        threading.Thread(target=loop, daemon=True).start()
+    main()
 
 
 @cli.command()
-@click.option("--once", is_flag=True, help="Run a single tick and exit.")
+@click.argument("task_name")
+@click.option("--pool", "pool_name", help="The task's pool, if its name isn't unique.")
 @click.pass_obj
-def scheduler(project: Project, once: bool):
-    """Enqueue task runs as they come due."""
-    scheduler = Scheduler(project.backend, project.pools)
-    if once:
-        scheduler.tick()
-    else:
-        scheduler.loop()
-
-
-@cli.command()
-@click.option("--pool", "pool_name", default="default", show_default=True)
-@click.pass_obj
-def worker(project: Project, pool_name: str):
-    """Execute task runs from one pool's queue."""
-    Worker(project.backend, project.pool(pool_name)).loop()
+def enqueue(project: Project, task_name: str, pool_name: str | None):
+    """Add a run of a task to its pool's queue, outside its schedule."""
+    pools = [project.pool(pool_name)] if pool_name else project.pools
+    matches = [pool for pool in pools if any(task.name == task_name for task in pool.tasks)]
+    if not matches:
+        raise click.UsageError(f"No task named {task_name!r}.")
+    if len(matches) > 1:
+        names = ", ".join(pool.pool_name for pool in matches)
+        raise click.UsageError(f"Task {task_name!r} is in several pools ({names}); pass --pool.")
+    pool = matches[0]
+    run = TaskRun.new(pool.pool_name, task_name, utcnow())
+    try:
+        queue = project.backend.queue(pool.pool_name)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    project.backend.run_store.put(run)
+    queue.put(run)
+    project.backend.wake(pool, 1)
+    click.echo(f"Queued {pool.pool_name}/{task_name} as {run.run_id}")
 
 
 def _require_cloud(project: Project, command: str):

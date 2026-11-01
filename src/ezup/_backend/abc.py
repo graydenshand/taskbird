@@ -12,7 +12,11 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from ezup import TaskRun
+from ezup import Pool, TaskRun
+
+
+class BackendError(Exception):
+    """A backend couldn't be reached or isn't set up, e.g. nothing is deployed."""
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,9 @@ class Backend(ABC):
     @abstractmethod
     def run_store(self) -> RunStore:
         """The run history store."""
+
+    def wake(self, pool: Pool, queued: int) -> None:
+        """Make sure `pool` will pick up `queued` runs that were just queued."""
 
     @contextmanager
     def running(self):

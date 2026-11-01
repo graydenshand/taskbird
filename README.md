@@ -10,8 +10,9 @@ altnames:
 ## Deploying to AWS
 
 ```sh
-ezup --backend aws deploy    # build + push the image, create/update the stack
-ezup --backend aws destroy   # delete everything, including run history
+ezup --backend aws deploy         # build + push the image, create/update the stack
+ezup --backend aws destroy        # delete everything, including run history
+ezup --backend aws enqueue hello  # queue a run of `hello`, outside its schedule
 ```
 
 Uses your normal AWS credentials and region (`AWS_PROFILE`, `AWS_REGION`, ...)

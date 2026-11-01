@@ -1,7 +1,7 @@
 """Local backend: queues and run history as JSON files under a directory.
 
-Files (rather than in-memory lists) let `ezup scheduler` and `ezup worker`
-run as separate processes, the same way they do in the cloud.
+Files (rather than in-memory lists) let several `ezup start` processes and
+`ezup enqueue` share queues, the same way they do in the cloud.
 """
 
 import time

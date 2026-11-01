@@ -10,7 +10,7 @@
 Every container runs the project image with ezup's own CLI and EZUP_APP,
 EZUP_BACKEND=aws, EZUP_STACK and EZUP_BUCKET set:
 
-- Worker (fargate service per pool): `python -m ezup worker --pool <name>`
+- Worker (fargate service per pool): `python -m ezup start --pool <name>`
 - Scheduler (lambda): `python -m ezup lambda-scheduler`, one `Scheduler.tick` per invocation
 
 The ECR repository lives outside the stack, because the image has to be
@@ -41,7 +41,7 @@ from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker
 from ezup._runs import utcnow
 from ezup._scheduler import Scheduler
 
-from .abc import Backend, Message, Queue, RunStore
+from .abc import Backend, BackendError, Message, Queue, RunStore
 
 # How ECS and Lambda spell each Docker platform; both run either architecture
 ECS_ARCHITECTURES = {LINUX_ARM64: "ARM64", LINUX_AMD64: "X86_64"}
@@ -60,11 +60,13 @@ MAX_PROTECTION = 2880
 METRIC_NAMESPACE = "ezup"
 QUEUED_METRIC = "Queued"
 
+MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue")
+
 RUNS_PREFIX = "runs/"
 LAST_TICK_KEY = "scheduler/last_tick"
 
 
-class DeployError(Exception):
+class DeployError(BackendError):
     """The deployment couldn't be completed."""
 
 
@@ -146,19 +148,41 @@ class AWSBackend(Backend):
     @classmethod
     def from_env(cls) -> "AWSBackend":
         """The backend a deployed container is configured for."""
-        try:
-            return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
-        except KeyError as e:
-            raise RuntimeError(
-                f"{e.args[0]} is not set. The aws backend runs inside a deployment "
-                "made with `ezup --backend aws deploy`."
-            ) from None
+        return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
+
+    @classmethod
+    def from_stack(cls, root: Path) -> "AWSBackend":
+        """The backend for a project's deployment, looked up from outside it."""
+        stack = stack_name(root)
+        with _aws_errors():
+            try:
+                outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)
+            except ClientError as e:
+                if "does not exist" in str(e):
+                    raise DeployError(
+                        f"{stack} isn't deployed. Run `ezup --backend aws deploy` first."
+                    ) from None
+                raise
+        bucket = next(
+            output["OutputValue"]
+            for output in outputs["Stacks"][0].get("Outputs", [])
+            if output["OutputKey"] == "Bucket"
+        )
+        return cls(stack, bucket)
 
     def queue(self, pool_name: str) -> Queue:
         # Cached: a warm Lambda serves many ticks from one process
         if pool_name not in self._queues:
-            url = self.sqs.get_queue_url(QueueName=queue_name(self.stack, pool_name))["QueueUrl"]
-            self._queues[pool_name] = SQSQueue(self.sqs, url)
+            try:
+                url = self.sqs.get_queue_url(QueueName=queue_name(self.stack, pool_name))
+            except ClientError as e:
+                # SQS reports either code, depending on the protocol botocore speaks
+                if e.response["Error"]["Code"] not in MISSING_QUEUE_CODES:
+                    raise
+                raise DeployError(
+                    f"Pool {pool_name!r} isn't deployed. Run `ezup --backend aws deploy` first."
+                ) from None
+            self._queues[pool_name] = SQSQueue(self.sqs, url["QueueUrl"])
         return self._queues[pool_name]
 
     @property
@@ -565,7 +589,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                         "Name": "worker",
                         "Image": image.uri,
                         "Essential": True,
-                        "Command": ["python", "-m", "ezup", "worker", "--pool", pool.pool_name],
+                        "Command": ["python", "-m", "ezup", "start", "--pool", pool.pool_name],
                         "Environment": [{"Name": k, "Value": v} for k, v in env.items()],
                         "LogConfiguration": {
                             "LogDriver": "awslogs",
