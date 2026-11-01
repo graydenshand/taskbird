@@ -16,12 +16,29 @@ def find_project_root(start: Path) -> Path | None:
     return None
 
 
+def _pyproject(root: Path) -> dict:
+    with open(root / "pyproject.toml", "rb") as f:
+        return tomllib.load(f)
+
+
+def ezup_config(root: Path) -> dict:
+    """The [tool.ezup] table in pyproject.toml."""
+    return _pyproject(root).get("tool", {}).get("ezup", {})
+
+
+def project_name(root: Path) -> str:
+    """The [project] name in pyproject.toml."""
+    name = _pyproject(root).get("project", {}).get("name")
+    if name is None:
+        raise ValueError(f"No [project] name in {root / 'pyproject.toml'}.")
+    return name
+
+
 def configured_app(root: Path | None) -> str | None:
     """The `app` module named under [tool.ezup] in pyproject.toml."""
     if root is None:
         return None
-    with open(root / "pyproject.toml", "rb") as f:
-        return tomllib.load(f).get("tool", {}).get("ezup", {}).get("app")
+    return ezup_config(root).get("app")
 
 
 def load_app(app: str, root: Path) -> list[Pool]:

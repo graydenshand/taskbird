@@ -9,6 +9,7 @@ a queue per pool and a run store.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ezup import TaskRun
@@ -61,3 +62,8 @@ class Backend(ABC):
     @abstractmethod
     def run_store(self) -> RunStore:
         """The run history store."""
+
+    @contextmanager
+    def running(self):
+        """Held while a worker executes a run, e.g. to protect it from scale-in."""
+        yield

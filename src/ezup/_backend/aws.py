@@ -1,24 +1,318 @@
+"""AWS deployment: one CloudFormation stack per project.
+
+- S3 bucket: run records (runs/<run_id>.json) and scheduler state
+- Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
+  autoscaling on queue depth
+- Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
+  worker itself when it queues runs for a pool scaled to zero, since waiting
+  for SQS metrics to trigger scale-out can take minutes.
+
+Every container runs the project image with ezup's own CLI and EZUP_APP,
+EZUP_BACKEND=aws, EZUP_STACK and EZUP_BUCKET set:
+
+- Worker (fargate service per pool): `python -m ezup worker --pool <name>`
+- Scheduler (lambda): `python -m ezup lambda-scheduler`, one `Scheduler.tick` per invocation
+
+The ECR repository lives outside the stack, because the image has to be
+pushed before the stack can reference it.
+"""
+
 import base64
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from urllib.request import Request, urlopen
 
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+from ezup import Pool, TaskRun
+from ezup._config import ezup_config, project_name
 from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
+from ezup._runs import utcnow
+from ezup._scheduler import Scheduler
 
-from .abc import Backend, Queue, RunStore
+from .abc import Backend, Message, Queue, RunStore
 
 # How ECS and Lambda spell each Docker platform; both run either architecture
 ECS_ARCHITECTURES = {LINUX_ARM64: "ARM64", LINUX_AMD64: "X86_64"}
 LAMBDA_ARCHITECTURES = {LINUX_ARM64: "arm64", LINUX_AMD64: "x86_64"}
 
+# Claimed messages stay invisible while a heartbeat keeps extending them, so
+# runs can be long but a crashed worker's run reappears within a minute
+VISIBILITY_TIMEOUT = 60
+HEARTBEAT_INTERVAL = 20
+# Runs that crash their worker this many times go to the dead letter queue
+MAX_RECEIVES = 3
+# The longest ECS task scale-in protection allows, in minutes
+MAX_PROTECTION = 2880
+
+# Runs the scheduler queued, published per pool so scaling sees them right away
+METRIC_NAMESPACE = "ezup"
+QUEUED_METRIC = "Queued"
+
+RUNS_PREFIX = "runs/"
+LAST_TICK_KEY = "scheduler/last_tick"
+
+
+class DeployError(Exception):
+    """The deployment couldn't be completed."""
+
+
+# Runtime: the backend workers and the scheduler use inside AWS
+
+
+class SQSQueue(Queue):
+    """A pool's SQS queue."""
+
+    def __init__(self, sqs, url: str):
+        self.sqs = sqs
+        self.url = url
+        self._heartbeats: dict[str, threading.Event] = {}
+
+    def put(self, run: TaskRun) -> None:
+        self.sqs.send_message(QueueUrl=self.url, MessageBody=run.to_json())
+
+    def get(self, timeout: float) -> Message | None:
+        # SQS long polls for at most 20 seconds
+        response = self.sqs.receive_message(
+            QueueUrl=self.url, MaxNumberOfMessages=1, WaitTimeSeconds=min(20, math.ceil(timeout))
+        )
+        if not response.get("Messages"):
+            return None
+        message = response["Messages"][0]
+        receipt = message["ReceiptHandle"]
+        stop = threading.Event()
+        self._heartbeats[receipt] = stop
+        threading.Thread(target=self._heartbeat, args=(receipt, stop), daemon=True).start()
+        return Message(TaskRun.from_json(message["Body"]), receipt)
+
+    def _heartbeat(self, receipt: str, stop: threading.Event):
+        while not stop.wait(HEARTBEAT_INTERVAL):
+            self.sqs.change_message_visibility(
+                QueueUrl=self.url, ReceiptHandle=receipt, VisibilityTimeout=VISIBILITY_TIMEOUT
+            )
+
+    def ack(self, message: Message) -> None:
+        self._heartbeats.pop(message.receipt).set()
+        self.sqs.delete_message(QueueUrl=self.url, ReceiptHandle=message.receipt)
+
+
+class S3RunStore(RunStore):
+    """Run records as one JSON object per run."""
+
+    def __init__(self, s3, bucket: str):
+        self.s3 = s3
+        self.bucket = bucket
+
+    def put(self, run: TaskRun) -> None:
+        self.s3.put_object(
+            Bucket=self.bucket,
+            Key=f"{RUNS_PREFIX}{run.run_id}.json",
+            Body=run.to_json().encode(),
+            ContentType="application/json",
+        )
+
+    def get(self, run_id: str) -> TaskRun | None:
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=f"{RUNS_PREFIX}{run_id}.json")
+        except self.s3.exceptions.NoSuchKey:
+            return None
+        return TaskRun.from_json(response["Body"].read().decode())
+
 
 class AWSBackend(Backend):
     """SQS queue per pool, run records in S3."""
 
+    def __init__(self, stack: str, bucket: str):
+        self.stack = stack
+        self.bucket = bucket
+        self.s3 = boto3.client("s3")
+        self.sqs = boto3.client("sqs")
+        self.ecs = boto3.client("ecs")
+        self.cloudwatch = boto3.client("cloudwatch")
+        self._run_store = S3RunStore(self.s3, bucket)
+        self._queues: dict[str, SQSQueue] = {}
+
+    @classmethod
+    def from_env(cls) -> "AWSBackend":
+        """The backend a deployed container is configured for."""
+        try:
+            return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
+        except KeyError as e:
+            raise RuntimeError(
+                f"{e.args[0]} is not set. The aws backend runs inside a deployment "
+                "made with `ezup --backend aws deploy`."
+            ) from None
+
     def queue(self, pool_name: str) -> Queue:
-        raise NotImplementedError("AWS queue not implemented yet.")
+        # Cached: a warm Lambda serves many ticks from one process
+        if pool_name not in self._queues:
+            url = self.sqs.get_queue_url(QueueName=queue_name(self.stack, pool_name))["QueueUrl"]
+            self._queues[pool_name] = SQSQueue(self.sqs, url)
+        return self._queues[pool_name]
 
     @property
     def run_store(self) -> RunStore:
-        raise NotImplementedError("AWS run store not implemented yet.")
+        return self._run_store
+
+    @contextmanager
+    def running(self):
+        # Fargate workers are protected from scale-in while they execute a run,
+        # so autoscaling only ever stops idle workers
+        agent = os.environ.get("ECS_AGENT_URI")
+        if agent is None:
+            yield
+            return
+        _set_task_protection(agent, True)
+        try:
+            yield
+        finally:
+            _set_task_protection(agent, False)
+
+    def wake(self, pool: Pool, queued: int):
+        """Make sure an autoscaled pool will pick up runs that were just queued.
+
+        The Queued metric feeds the scaling alarms, so they count the runs
+        before SQS reports them, and it keeps the idle alarm from scaling a
+        just-woken pool straight back to zero.
+        """
+        if pool.min_workers == pool.max_workers:
+            return
+        self.cloudwatch.put_metric_data(
+            Namespace=METRIC_NAMESPACE,
+            MetricData=[
+                {
+                    "MetricName": QUEUED_METRIC,
+                    "Dimensions": _queued_dimensions(self.stack, pool.pool_name),
+                    "Value": queued,
+                    "Unit": "Count",
+                }
+            ],
+        )
+        if pool.min_workers > 0:
+            return
+        service = self.ecs.describe_services(cluster=self.stack, services=[pool.pool_name])
+        if service["services"][0]["desiredCount"] == 0:
+            self.ecs.update_service(cluster=self.stack, service=pool.pool_name, desiredCount=1)
+            print(f"Started a worker for pool {pool.pool_name}")
+
+    def claim_tick(self, now: datetime) -> datetime | None:
+        """Claim the scheduler window since the previous tick and return its start.
+
+        A conditional write lets only one invocation claim each window, so
+        overlapping or repeated invocations can't enqueue a run twice. None
+        when there's nothing to claim: the first tick, or another invocation
+        got there first.
+        """
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=LAST_TICK_KEY)
+        except self.s3.exceptions.NoSuchKey:
+            last_tick, condition = None, {"IfNoneMatch": "*"}
+        else:
+            last_tick = datetime.fromisoformat(response["Body"].read().decode())
+            condition = {"IfMatch": response["ETag"]}
+            if now <= last_tick:
+                return None
+        try:
+            self.s3.put_object(
+                Bucket=self.bucket, Key=LAST_TICK_KEY, Body=now.isoformat().encode(), **condition
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] in ("PreconditionFailed", "ConditionalRequestConflict"):
+                return None
+            raise
+        return last_tick
+
+
+def _set_task_protection(agent_uri: str, enabled: bool):
+    body = {"ProtectionEnabled": enabled}
+    if enabled:
+        body["ExpiresInMinutes"] = MAX_PROTECTION
+    request = Request(
+        f"{agent_uri}/task-protection/v1/state",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="PUT",
+    )
+    # Best effort: an unprotected worker is still a working worker
+    try:
+        urlopen(request, timeout=10).close()
+    except OSError as e:
+        print(f"Couldn't update task scale-in protection: {e}", file=sys.stderr)
+
+
+def serve_lambda(handler):
+    """Serve invocations over the Lambda runtime API.
+
+    The project image is a plain Python image, so it speaks the runtime API
+    itself instead of depending on awslambdaric.
+    """
+    base = f"http://{os.environ['AWS_LAMBDA_RUNTIME_API']}/2018-06-01/runtime/invocation"
+    while True:
+        with urlopen(f"{base}/next") as response:
+            request_id = response.headers["Lambda-Runtime-Aws-Request-Id"]
+            event = json.load(response)
+        try:
+            path, body = "response", handler(event)
+        except Exception as e:
+            traceback.print_exc()
+            path, body = "error", {
+                "errorMessage": str(e),
+                "errorType": type(e).__name__,
+                "stackTrace": traceback.format_exc().splitlines(),
+            }
+        request = Request(f"{base}/{request_id}/{path}", data=json.dumps(body).encode())
+        urlopen(request).close()
+
+
+def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
+    """Run one scheduler tick per Lambda invocation."""
+
+    def handler(event):
+        now = utcnow()
+        last_tick = backend.claim_tick(now)
+        if last_tick is None:
+            return {"queued": []}
+        runs = Scheduler(backend, pools, last_tick).tick(now)
+        for run in runs:
+            print(f"Queued {run.pool}/{run.task} as {run.run_id}")
+        for pool in pools:
+            queued = sum(run.pool == pool.pool_name for run in runs)
+            if queued:
+                backend.wake(pool, queued)
+        return {"queued": [run.run_id for run in runs]}
+
+    serve_lambda(handler)
+
+
+# Deployment
+
+
+def stack_name(root: Path) -> str:
+    """The CloudFormation stack (and ECR repository) name for a project."""
+    try:
+        name = project_name(root)
+    except (FileNotFoundError, ValueError) as e:
+        raise DeployError(f"Deploying needs a pyproject.toml with a [project] name: {e}") from e
+    return "ezup-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def queue_name(stack: str, pool_name: str) -> str:
+    return f"{stack}-{pool_name}"
+
+
+def _queued_dimensions(stack: str, pool_name: str) -> list[dict]:
+    return [{"Name": "Stack", "Value": stack}, {"Name": "Pool", "Value": pool_name}]
 
 
 def ensure_repository(ecr, name: str) -> str:
@@ -27,6 +321,27 @@ def ensure_repository(ecr, name: str) -> str:
         response = ecr.describe_repositories(repositoryNames=[name])
     except ecr.exceptions.RepositoryNotFoundException:
         response = ecr.create_repository(repositoryName=name)
+        # Each deploy pushes a new :latest and leaves the old image untagged;
+        # keep a few for rollbacks and expire the rest
+        ecr.put_lifecycle_policy(
+            repositoryName=name,
+            lifecyclePolicyText=json.dumps(
+                {
+                    "rules": [
+                        {
+                            "rulePriority": 1,
+                            "description": "Expire old images",
+                            "selection": {
+                                "tagStatus": "untagged",
+                                "countType": "imageCountMoreThan",
+                                "countNumber": 10,
+                            },
+                            "action": {"type": "expire"},
+                        }
+                    ]
+                }
+            ),
+        )
         return response["repository"]["repositoryUri"]
     return response["repositories"][0]["repositoryUri"]
 
@@ -45,11 +360,615 @@ def push_image(ecr, root: Path, repository: str) -> Image:
     return build_and_push(root, uri)
 
 
-def aws_deploy():
-    """Deploy to AWS.
+@dataclass(frozen=True)
+class Network:
+    """Where Fargate workers run. They only make outbound connections."""
 
-    The image runs ezup's own CLI with EZUP_APP and EZUP_BACKEND=aws set:
+    vpc_id: str
+    subnets: list[str]
+    assign_public_ip: bool
 
-    - Worker (fargate service per pool): `python -m ezup worker --pool <name>`
-    - Scheduler (lambda, invoked by EventBridge): one `Scheduler.tick` per invocation
+
+def find_network(ec2, config: dict) -> Network:
+    """The subnets under [tool.ezup.aws], else the default VPC's.
+
+    Default VPC subnets are public, so workers get public IPs to reach AWS
+    APIs and ECR without a NAT gateway. Inbound traffic is still blocked.
     """
+    subnets = config.get("subnets")
+    if subnets is None:
+        vpcs = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
+        if not vpcs:
+            raise DeployError(
+                "This region has no default VPC. Set `subnets` under [tool.ezup.aws] "
+                "in pyproject.toml."
+            )
+        vpc_id = vpcs[0]["VpcId"]
+        response = ec2.describe_subnets(
+            Filters=[
+                {"Name": "vpc-id", "Values": [vpc_id]},
+                {"Name": "default-for-az", "Values": ["true"]},
+            ]
+        )
+        subnets = [subnet["SubnetId"] for subnet in response["Subnets"]]
+    else:
+        vpc_ids = {s["VpcId"] for s in ec2.describe_subnets(SubnetIds=subnets)["Subnets"]}
+        if len(vpc_ids) != 1:
+            raise DeployError("The subnets under [tool.ezup.aws] must all be in one VPC.")
+        vpc_id = vpc_ids.pop()
+    return Network(vpc_id, subnets, config.get("assign_public_ip", True))
+
+
+def logical_id(pool_name: str) -> str:
+    """A CloudFormation logical id for a pool, e.g. 'etl-jobs' -> 'EtlJobs'."""
+    return "".join(part[:1].upper() + part[1:] for part in re.split(r"[-_]", pool_name))
+
+
+def _sub(template: str) -> dict:
+    return {"Fn::Sub": template}
+
+
+def _assume_role(service: str) -> dict:
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}
+        ],
+    }
+
+
+def _policy(name: str, statements: list[dict]) -> dict:
+    return {"PolicyName": name, "PolicyDocument": {"Version": "2012-10-17", "Statement": statements}}
+
+
+def _bucket_statements(*actions: str) -> list[dict]:
+    return [
+        {"Effect": "Allow", "Action": list(actions), "Resource": _sub("${Bucket.Arn}/*")},
+        # Without ListBucket, reading a missing key is AccessDenied rather than NoSuchKey
+        {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": _sub("${Bucket.Arn}")},
+    ]
+
+
+def _backlog_metrics(stack: str, pool_name: str, queue_id: str) -> list[dict]:
+    """Messages waiting plus messages being worked on, per minute.
+
+    SQS reports late, so runs the scheduler just queued count too. They're
+    usually also in the queue, so the two are combined with MAX, not added.
+    """
+
+    def stat(id_, namespace, metric_name, dimensions, statistic):
+        return {
+            "Id": id_,
+            "ReturnData": False,
+            "MetricStat": {
+                "Metric": {
+                    "Namespace": namespace,
+                    "MetricName": metric_name,
+                    "Dimensions": dimensions,
+                },
+                "Period": 60,
+                "Stat": statistic,
+            },
+        }
+
+    queue = [{"Name": "QueueName", "Value": {"Fn::GetAtt": [queue_id, "QueueName"]}}]
+    return [
+        stat("visible", "AWS/SQS", "ApproximateNumberOfMessagesVisible", queue, "Maximum"),
+        stat("inflight", "AWS/SQS", "ApproximateNumberOfMessagesNotVisible", queue, "Maximum"),
+        stat(
+            "queued",
+            METRIC_NAMESPACE,
+            QUEUED_METRIC,
+            _queued_dimensions(stack, pool_name),
+            "Sum",
+        ),
+        {"Id": "depth", "Expression": "FILL(visible, 0) + FILL(inflight, 0)", "ReturnData": False},
+        {
+            "Id": "backlog",
+            "Expression": "MAX([depth, FILL(queued, 0)])",
+            "Label": "Backlog",
+            "ReturnData": True,
+        },
+    ]
+
+
+def _scale_out_steps(max_workers: int) -> list[dict]:
+    """One worker per run in the backlog, up to max_workers.
+
+    Step bounds are relative to the alarm threshold of 1, so backlog b falls in
+    [b - 1, b). Policies allow 20 steps, so large pools scale in coarser jumps.
+    """
+    capacities = sorted({math.ceil(max_workers * i / 20) for i in range(1, 21)})
+    steps = []
+    lower = 0
+    for capacity in capacities:
+        step = {"MetricIntervalLowerBound": lower, "ScalingAdjustment": capacity}
+        if capacity < max_workers:
+            step["MetricIntervalUpperBound"] = capacity
+        steps.append(step)
+        lower = capacity
+    return steps
+
+
+def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env: dict) -> dict:
+    id_ = logical_id(pool.pool_name)
+    queue = queue_name(stack, pool.pool_name)
+    resources = {
+        f"{id_}DeadLetterQueue": {
+            "Type": "AWS::SQS::Queue",
+            "Properties": {"QueueName": f"{queue}-dlq", "MessageRetentionPeriod": 1209600},
+        },
+        f"{id_}Queue": {
+            "Type": "AWS::SQS::Queue",
+            "Properties": {
+                "QueueName": queue,
+                "VisibilityTimeout": VISIBILITY_TIMEOUT,
+                "RedrivePolicy": {
+                    "deadLetterTargetArn": {"Fn::GetAtt": [f"{id_}DeadLetterQueue", "Arn"]},
+                    "maxReceiveCount": MAX_RECEIVES,
+                },
+            },
+        },
+        f"{id_}LogGroup": {
+            "Type": "AWS::Logs::LogGroup",
+            "Properties": {"LogGroupName": f"/ezup/{stack}/{pool.pool_name}", "RetentionInDays": 30},
+        },
+        f"{id_}TaskRole": {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": _assume_role("ecs-tasks.amazonaws.com"),
+                **({"ManagedPolicyArns": pool.policies} if pool.policies else {}),
+                "Policies": [
+                    _policy(
+                        "ezup-worker",
+                        [
+                            *_bucket_statements("s3:GetObject", "s3:PutObject"),
+                            {
+                                "Effect": "Allow",
+                                "Action": [
+                                    "sqs:GetQueueUrl",
+                                    "sqs:ReceiveMessage",
+                                    "sqs:ChangeMessageVisibility",
+                                    "sqs:DeleteMessage",
+                                ],
+                                "Resource": {"Fn::GetAtt": [f"{id_}Queue", "Arn"]},
+                            },
+                            {
+                                "Effect": "Allow",
+                                "Action": "ecs:UpdateTaskProtection",
+                                "Resource": _sub(
+                                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}"
+                                    ":task/${Cluster}/*"
+                                ),
+                            },
+                        ],
+                    )
+                ],
+            },
+        },
+        f"{id_}TaskDefinition": {
+            "Type": "AWS::ECS::TaskDefinition",
+            "Properties": {
+                "Family": queue,
+                "Cpu": str(round(pool.cpu * 1024)),
+                "Memory": str(round(pool.memory * 1024)),
+                "NetworkMode": "awsvpc",
+                "RequiresCompatibilities": ["FARGATE"],
+                "RuntimePlatform": {
+                    "CpuArchitecture": ECS_ARCHITECTURES[image.platform],
+                    "OperatingSystemFamily": "LINUX",
+                },
+                "ExecutionRoleArn": {"Fn::GetAtt": ["ExecutionRole", "Arn"]},
+                "TaskRoleArn": {"Fn::GetAtt": [f"{id_}TaskRole", "Arn"]},
+                "ContainerDefinitions": [
+                    {
+                        "Name": "worker",
+                        "Image": image.uri,
+                        "Essential": True,
+                        "Command": ["python", "-m", "ezup", "worker", "--pool", pool.pool_name],
+                        "Environment": [{"Name": k, "Value": v} for k, v in env.items()],
+                        "LogConfiguration": {
+                            "LogDriver": "awslogs",
+                            "Options": {
+                                "awslogs-group": {"Ref": f"{id_}LogGroup"},
+                                "awslogs-region": {"Ref": "AWS::Region"},
+                                "awslogs-stream-prefix": "worker",
+                            },
+                        },
+                    }
+                ],
+            },
+        },
+        f"{id_}Service": {
+            "Type": "AWS::ECS::Service",
+            "Properties": {
+                "ServiceName": pool.pool_name,
+                "Cluster": {"Ref": "Cluster"},
+                "LaunchType": "FARGATE",
+                "TaskDefinition": {"Ref": f"{id_}TaskDefinition"},
+                "DesiredCount": pool.min_workers,
+                "NetworkConfiguration": {
+                    "AwsvpcConfiguration": {
+                        "Subnets": network.subnets,
+                        "SecurityGroups": [{"Ref": "SecurityGroup"}],
+                        "AssignPublicIp": "ENABLED" if network.assign_public_ip else "DISABLED",
+                    }
+                },
+                # Fail the deploy fast if workers can't start, instead of retrying for hours
+                "DeploymentConfiguration": {
+                    "DeploymentCircuitBreaker": {"Enable": True, "Rollback": True}
+                },
+                "EnableECSManagedTags": True,
+                "PropagateTags": "SERVICE",
+                "Tags": [{"Key": "ezup:pool", "Value": pool.pool_name}],
+            },
+        },
+    }
+    if pool.min_workers == pool.max_workers:
+        return resources
+
+    # Scale on backlog: out to one worker per run (up to max_workers), and back
+    # in to min_workers once the queue has been empty for idle_timeout. Workers
+    # running a run are protected from scale-in, so only idle ones are stopped.
+    idle_minutes = max(1, math.ceil(pool.idle_timeout.total_seconds() / 60))
+    resources |= {
+        f"{id_}ScalableTarget": {
+            "Type": "AWS::ApplicationAutoScaling::ScalableTarget",
+            "Properties": {
+                "ServiceNamespace": "ecs",
+                "ScalableDimension": "ecs:service:DesiredCount",
+                "ResourceId": _sub(f"service/${{Cluster}}/${{{id_}Service.Name}}"),
+                "MinCapacity": pool.min_workers,
+                "MaxCapacity": pool.max_workers,
+            },
+        },
+        f"{id_}ScaleOutPolicy": {
+            "Type": "AWS::ApplicationAutoScaling::ScalingPolicy",
+            "Properties": {
+                "PolicyName": f"{queue}-scale-out",
+                "PolicyType": "StepScaling",
+                "ScalingTargetId": {"Ref": f"{id_}ScalableTarget"},
+                "StepScalingPolicyConfiguration": {
+                    "AdjustmentType": "ExactCapacity",
+                    "Cooldown": 60,
+                    "MetricAggregationType": "Maximum",
+                    "StepAdjustments": _scale_out_steps(pool.max_workers),
+                },
+            },
+        },
+        f"{id_}ScaleInPolicy": {
+            "Type": "AWS::ApplicationAutoScaling::ScalingPolicy",
+            "Properties": {
+                "PolicyName": f"{queue}-scale-in",
+                "PolicyType": "StepScaling",
+                "ScalingTargetId": {"Ref": f"{id_}ScalableTarget"},
+                "StepScalingPolicyConfiguration": {
+                    "AdjustmentType": "ExactCapacity",
+                    "Cooldown": 60,
+                    "MetricAggregationType": "Maximum",
+                    "StepAdjustments": [
+                        {"MetricIntervalUpperBound": 0, "ScalingAdjustment": pool.min_workers}
+                    ],
+                },
+            },
+        },
+        f"{id_}BacklogAlarm": {
+            "Type": "AWS::CloudWatch::Alarm",
+            "Properties": {
+                "AlarmDescription": f"Scale out ezup pool {pool.pool_name}",
+                "Metrics": _backlog_metrics(stack, pool.pool_name, f"{id_}Queue"),
+                "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+                "Threshold": 1,
+                "EvaluationPeriods": 1,
+                "TreatMissingData": "notBreaching",
+                "AlarmActions": [{"Ref": f"{id_}ScaleOutPolicy"}],
+            },
+        },
+        f"{id_}IdleAlarm": {
+            "Type": "AWS::CloudWatch::Alarm",
+            "Properties": {
+                "AlarmDescription": f"Scale in ezup pool {pool.pool_name}",
+                "Metrics": _backlog_metrics(stack, pool.pool_name, f"{id_}Queue"),
+                "ComparisonOperator": "LessThanThreshold",
+                "Threshold": 1,
+                "EvaluationPeriods": idle_minutes,
+                "DatapointsToAlarm": idle_minutes,
+                # SQS stops reporting metrics for queues that sit idle
+                "TreatMissingData": "breaching",
+                "AlarmActions": [{"Ref": f"{id_}ScaleInPolicy"}],
+            },
+        },
+    }
+    return resources
+
+
+def build_template(stack: str, app: str, pools: list[Pool], image: Image, network: Network) -> dict:
+    """The CloudFormation template for a project."""
+    if len(f"{stack}-scheduler") > 64:
+        raise DeployError(f"Project name is too long; {stack!r} must be at most 54 characters.")
+    ids = [logical_id(pool.pool_name) for pool in pools]
+    if len(set(ids)) != len(ids):
+        raise DeployError("Pool names must stay distinct ignoring '-' and '_'.")
+    for pool in pools:
+        if len(queue_name(stack, pool.pool_name)) > 76:  # room for the "-dlq" suffix
+            raise DeployError(f"Pool name {pool.pool_name!r} is too long for project {stack!r}.")
+
+    env = {
+        "EZUP_APP": app,
+        "EZUP_BACKEND": "aws",
+        "EZUP_STACK": stack,
+        "EZUP_BUCKET": {"Ref": "Bucket"},
+        "PYTHONUNBUFFERED": "1",
+    }
+    resources = {
+        # Retained so the stack can be deleted without emptying it first;
+        # `ezup destroy` empties and deletes it afterwards
+        "Bucket": {
+            "Type": "AWS::S3::Bucket",
+            "DeletionPolicy": "Retain",
+            "UpdateReplacePolicy": "Retain",
+            "Properties": {
+                "PublicAccessBlockConfiguration": {
+                    "BlockPublicAcls": True,
+                    "BlockPublicPolicy": True,
+                    "IgnorePublicAcls": True,
+                    "RestrictPublicBuckets": True,
+                }
+            },
+        },
+        "Cluster": {"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": stack}},
+        "ExecutionRole": {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": _assume_role("ecs-tasks.amazonaws.com"),
+                "ManagedPolicyArns": [
+                    _sub(
+                        "arn:${AWS::Partition}:iam::aws:policy/service-role/"
+                        "AmazonECSTaskExecutionRolePolicy"
+                    )
+                ],
+            },
+        },
+        "SecurityGroup": {
+            "Type": "AWS::EC2::SecurityGroup",
+            "Properties": {
+                "GroupDescription": f"ezup workers for {stack}: outbound only",
+                "VpcId": network.vpc_id,
+            },
+        },
+        "SchedulerLogGroup": {
+            "Type": "AWS::Logs::LogGroup",
+            "Properties": {"LogGroupName": f"/ezup/{stack}/scheduler", "RetentionInDays": 30},
+        },
+        "SchedulerRole": {
+            "Type": "AWS::IAM::Role",
+            "Properties": {
+                "AssumeRolePolicyDocument": _assume_role("lambda.amazonaws.com"),
+                "ManagedPolicyArns": [
+                    _sub(
+                        "arn:${AWS::Partition}:iam::aws:policy/service-role/"
+                        "AWSLambdaBasicExecutionRole"
+                    )
+                ],
+                "Policies": [
+                    _policy(
+                        "ezup-scheduler",
+                        [
+                            *_bucket_statements("s3:GetObject", "s3:PutObject"),
+                            {
+                                "Effect": "Allow",
+                                "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
+                                "Resource": [
+                                    {"Fn::GetAtt": [f"{id_}Queue", "Arn"]} for id_ in ids
+                                ],
+                            },
+                            {
+                                "Effect": "Allow",
+                                "Action": "cloudwatch:PutMetricData",
+                                "Resource": "*",
+                                "Condition": {
+                                    "StringEquals": {"cloudwatch:namespace": METRIC_NAMESPACE}
+                                },
+                            },
+                            {
+                                "Effect": "Allow",
+                                "Action": ["ecs:DescribeServices", "ecs:UpdateService"],
+                                "Resource": _sub(
+                                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}"
+                                    f":service/{stack}/*"
+                                ),
+                            },
+                        ],
+                    )
+                ],
+            },
+        },
+        "SchedulerFunction": {
+            "Type": "AWS::Lambda::Function",
+            "Properties": {
+                "FunctionName": f"{stack}-scheduler",
+                "PackageType": "Image",
+                "Code": {"ImageUri": image.uri},
+                "Architectures": [LAMBDA_ARCHITECTURES[image.platform]],
+                "ImageConfig": {
+                    "EntryPoint": ["python", "-m", "ezup"],
+                    "Command": ["lambda-scheduler"],
+                },
+                "Role": {"Fn::GetAtt": ["SchedulerRole", "Arn"]},
+                "Timeout": 60,
+                "MemorySize": 1024,
+                "Environment": {"Variables": env},
+                "LoggingConfig": {"LogGroup": {"Ref": "SchedulerLogGroup"}},
+            },
+        },
+        "SchedulerRule": {
+            "Type": "AWS::Events::Rule",
+            "Properties": {
+                "ScheduleExpression": "rate(1 minute)",
+                "State": "ENABLED",
+                "Targets": [
+                    {"Id": "scheduler", "Arn": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}
+                ],
+            },
+        },
+        "SchedulerPermission": {
+            "Type": "AWS::Lambda::Permission",
+            "Properties": {
+                "Action": "lambda:InvokeFunction",
+                "FunctionName": {"Ref": "SchedulerFunction"},
+                "Principal": "events.amazonaws.com",
+                "SourceArn": {"Fn::GetAtt": ["SchedulerRule", "Arn"]},
+            },
+        },
+    }
+    for pool in pools:
+        resources |= _pool_resources(stack, pool, image, network, env)
+    return {
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": f"ezup deployment of {stack}",
+        "Resources": resources,
+        "Outputs": {"Bucket": {"Value": {"Ref": "Bucket"}}},
+    }
+
+
+def _stack_status(cfn, stack: str) -> str | None:
+    try:
+        return cfn.describe_stacks(StackName=stack)["Stacks"][0]["StackStatus"]
+    except ClientError as e:
+        if "does not exist" in str(e):
+            return None
+        raise
+
+
+def _event_ids(cfn, stack: str) -> set[str]:
+    return {event["EventId"] for event in cfn.describe_stack_events(StackName=stack)["StackEvents"]}
+
+
+def _watch_stack(cfn, stack: str, seen: set[str]) -> str:
+    """Print stack events until the stack settles, and return its final status."""
+    while True:
+        events = cfn.describe_stack_events(StackName=stack)["StackEvents"]
+        for event in reversed(events):
+            if event["EventId"] in seen:
+                continue
+            seen.add(event["EventId"])
+            reason = event.get("ResourceStatusReason", "")
+            print(f"  {event['LogicalResourceId']}: {event['ResourceStatus']} {reason}".rstrip())
+        status = cfn.describe_stacks(StackName=stack)["Stacks"][0]["StackStatus"]
+        if not status.endswith("_IN_PROGRESS"):
+            return status
+        time.sleep(5)
+
+
+def _empty_bucket(s3, bucket: str):
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+        objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+        if objects:
+            s3.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+
+
+def _delete_stack(session, stack: str):
+    """Delete the stack, then the bucket it retains."""
+    cfn = session.client("cloudformation")
+    resources = cfn.describe_stack_resources(StackName=stack)["StackResources"]
+    # A stack whose creation failed may never have made the bucket
+    buckets = [
+        r["PhysicalResourceId"]
+        for r in resources
+        if r["LogicalResourceId"] == "Bucket" and r.get("PhysicalResourceId")
+    ]
+    cfn.delete_stack(StackName=stack)
+    cfn.get_waiter("stack_delete_complete").wait(
+        StackName=stack, WaiterConfig={"Delay": 5, "MaxAttempts": 360}
+    )
+    # Emptied after the stack is gone, so nothing writes to it in between
+    s3 = session.client("s3")
+    for bucket in buckets:
+        try:
+            _empty_bucket(s3, bucket)
+            s3.delete_bucket(Bucket=bucket)
+        except s3.exceptions.NoSuchBucket:
+            continue
+        print(f"Deleted bucket {bucket}.")
+
+
+# Inline templates are limited to 51,200 bytes
+TEMPLATE_LIMIT = 51200
+
+
+def apply_stack(session, stack: str, template: dict):
+    """Create or update the stack, printing progress until it settles."""
+    cfn = session.client("cloudformation")
+    body = json.dumps(template, separators=(",", ":"))
+    if len(body) > TEMPLATE_LIMIT:
+        raise DeployError(f"The template is {len(body)} bytes, over CloudFormation's limit.")
+    status = _stack_status(cfn, stack)
+    if status == "ROLLBACK_COMPLETE":
+        # A stack whose creation failed can only be deleted, then created again
+        print(f"Removing {stack}, whose creation failed earlier...")
+        _delete_stack(session, stack)
+        status = None
+
+    args = {
+        "StackName": stack,
+        "TemplateBody": body,
+        "Capabilities": ["CAPABILITY_IAM"],
+        "Tags": [{"Key": "ezup:project", "Value": stack}],
+    }
+    if status is None:
+        print(f"Creating stack {stack}...")
+        cfn.create_stack(**args)
+        seen = set()
+    else:
+        seen = _event_ids(cfn, stack)
+        print(f"Updating stack {stack}...")
+        try:
+            cfn.update_stack(**args)
+        except ClientError as e:
+            if "No updates are to be performed" in str(e):
+                print("Already up to date.")
+                return
+            raise
+    status = _watch_stack(cfn, stack, seen)
+    if status not in ("CREATE_COMPLETE", "UPDATE_COMPLETE"):
+        raise DeployError(f"Stack {stack} ended in {status}; see the events above.")
+
+
+@contextmanager
+def _aws_errors():
+    try:
+        yield
+    except (BotoCoreError, ClientError) as e:
+        raise DeployError(str(e)) from e
+
+
+def deploy(root: Path, app: str, pools: list[Pool]):
+    """Build and push the project image, then create or update the project's stack."""
+    if not pools:
+        raise DeployError(f"App {app!r} defines no pools.")
+    with _aws_errors():
+        session = boto3.Session()
+        stack = stack_name(root)
+        image = push_image(session.client("ecr"), root, stack)
+        network = find_network(session.client("ec2"), ezup_config(root).get("aws", {}))
+        template = build_template(stack, app, pools, image, network)
+        apply_stack(session, stack, template)
+    print(f"Deployed {stack} ({image.uri}).")
+
+
+def destroy(root: Path):
+    """Delete the project's stack, its run history bucket and its image repository."""
+    with _aws_errors():
+        session = boto3.Session()
+        cfn = session.client("cloudformation")
+        stack = stack_name(root)
+        if _stack_status(cfn, stack) is not None:
+            print(f"Deleting stack {stack}...")
+            _delete_stack(session, stack)
+        ecr = session.client("ecr")
+        try:
+            ecr.delete_repository(repositoryName=stack, force=True)
+            print(f"Deleted image repository {stack}.")
+        except ecr.exceptions.RepositoryNotFoundException:
+            pass
+    print(f"Destroyed {stack}.")

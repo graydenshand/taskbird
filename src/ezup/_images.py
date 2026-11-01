@@ -15,9 +15,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+
+from ezup._config import ezup_config
 
 UV_IMAGE = "ghcr.io/astral-sh/uv:0.13.5"
 
@@ -86,11 +87,6 @@ def python_version(root: Path) -> str:
     return f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
-def _ezup_config(root: Path) -> dict:
-    with open(root / "pyproject.toml", "rb") as f:
-        return tomllib.load(f).get("tool", {}).get("ezup", {})
-
-
 def check_docker():
     if shutil.which("docker") is None:
         raise ImageError(
@@ -120,7 +116,7 @@ def build(root: Path, tag: str, platform: str, push: bool) -> str:
     logged in) and the digest is the pushed manifest's.
     """
     check_docker()
-    dockerfile = _ezup_config(root).get("dockerfile")
+    dockerfile = ezup_config(root).get("dockerfile")
     if dockerfile is None and not (root / "uv.lock").is_file():
         raise ImageError("No uv.lock found. Run `uv lock` first.")
 
@@ -155,7 +151,31 @@ def build(root: Path, tag: str, platform: str, push: bool) -> str:
         env = os.environ | {"BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
         if subprocess.run(command, env=env).returncode != 0:
             raise ImageError("Image build failed.")
-        return json.loads(metadata.read_text())["containerimage.digest"]
+        digest = json.loads(metadata.read_text())["containerimage.digest"]
+        if push:
+            digest = _pushed_digest(tag) or digest
+        return digest
+
+
+def _pushed_digest(tag: str) -> str | None:
+    """The manifest digest Docker recorded when pushing `tag`, if the image is local.
+
+    The docker driver (and older buildx) reports the image config's digest as
+    containerimage.digest, which the registry doesn't know the image by.
+    Builders that don't keep a local copy report the manifest digest instead.
+    """
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", tag],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    repository = tag.rsplit(":", 1)[0]
+    for repo_digest in json.loads(result.stdout):
+        name, _, digest = repo_digest.partition("@")
+        if name == repository:
+            return digest
+    return None
 
 
 def build_and_push(root: Path, repository_uri: str, platform: str | None = None) -> Image:

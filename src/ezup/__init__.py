@@ -15,6 +15,9 @@ def check_the_weather():
 ```
 """
 
+import re
+from datetime import timedelta
+
 from ._runs import Status, TaskRun
 
 __all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun"]
@@ -35,16 +38,52 @@ POOLS = []
 """Global list of pools."""
 
 
+POOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+"""Pool names end up in cloud resource names, so they're kept to safe characters."""
+
+
 class Pool:
-    """A pool of workers."""
+    """A pool of workers.
+
+    Sizing and scaling only apply when deployed; locally every pool gets one worker.
+
+    - cpu: vCPUs per worker
+    - memory: GB of memory per worker
+    - min_workers / max_workers: `min_workers=0` scales to zero when idle (cheap,
+      cold starts); `min_workers>=1` stays warm (low latency)
+    - idle_timeout: how long the queue must be empty before scaling down to `min_workers`
+    - policies: permissions granted to workers (on AWS, IAM managed policy ARNs)
+    """
 
     pool_name: str
     tasks: list[Task]
 
-    def __init__(self, pool_name: str):
+    def __init__(
+        self,
+        pool_name: str,
+        *,
+        cpu: float = 0.25,
+        memory: float = 0.5,
+        min_workers: int = 0,
+        max_workers: int = 1,
+        idle_timeout: timedelta = timedelta(minutes=5),
+        policies: list[str] = (),
+    ):
+        if not POOL_NAME.fullmatch(pool_name):
+            raise ValueError(
+                f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'."
+            )
         if any(pool.pool_name == pool_name for pool in POOLS):
             raise ValueError(f"Pool {pool_name!r} is already defined.")
+        if not 0 <= min_workers <= max_workers or max_workers < 1:
+            raise ValueError("Pools need 0 <= min_workers <= max_workers and max_workers >= 1.")
         self.pool_name = pool_name
+        self.cpu = cpu
+        self.memory = memory
+        self.min_workers = min_workers
+        self.max_workers = max_workers
+        self.idle_timeout = idle_timeout
+        self.policies = list(policies)
         self.tasks = []
         POOLS.append(self)
 

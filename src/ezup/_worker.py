@@ -9,6 +9,7 @@ class Worker:
 
     def __init__(self, backend: Backend, pool: Pool):
         self.pool = pool
+        self.backend = backend
         self.queue = backend.queue(pool.pool_name)
         self.run_store = backend.run_store
 
@@ -17,17 +18,18 @@ class Worker:
         message = self.queue.get(timeout)
         if message is None:
             return
-        run = message.run.started()
-        self.run_store.put(run)
-        try:
-            # Inside the try: a task renamed or removed since the run was queued fails the run
-            self.pool.get_task(run.task).func()
-        except Exception:
-            run = run.failed(traceback.format_exc())
-        else:
-            run = run.succeeded()
-        self.run_store.put(run)
-        self.queue.ack(message)
+        with self.backend.running():
+            run = message.run.started()
+            self.run_store.put(run)
+            try:
+                # Inside the try: a task renamed or removed since the run was queued fails the run
+                self.pool.get_task(run.task).func()
+            except Exception:
+                run = run.failed(traceback.format_exc())
+            else:
+                run = run.succeeded()
+            self.run_store.put(run)
+            self.queue.ack(message)
 
     def loop(self):
         """Poll the queue and execute runs in a loop."""
