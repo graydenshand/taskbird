@@ -5,9 +5,11 @@ Files (rather than in-memory lists) let several `ezup start` processes and
 """
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ezup import TaskRun
+from ezup._runs import run_id_floor
 
 from .abc import Backend, Message, Queue, RunStore
 
@@ -51,7 +53,7 @@ class DirQueue(Queue):
 
 
 class DirRunStore(RunStore):
-    """Run records as one JSON file per run."""
+    """Run records as one JSON file per run, with its output in a .log file beside it."""
 
     def __init__(self, root: Path):
         self.root = root
@@ -65,6 +67,20 @@ class DirRunStore(RunStore):
             return TaskRun.from_json((self.root / f"{run_id}.json").read_text())
         except FileNotFoundError:
             return None
+
+    def put_log(self, run_id: str, text: str) -> None:
+        _atomic_write(self.root / f"{run_id}.log", text)
+
+    def get_log(self, run_id: str) -> str | None:
+        try:
+            return (self.root / f"{run_id}.log").read_text()
+        except FileNotFoundError:
+            return None
+
+    def list_ids(self, since: datetime) -> list[str]:
+        floor = run_id_floor(since)
+        ids = (path.stem for path in self.root.glob("*.json"))
+        return sorted(run_id for run_id in ids if run_id > floor)
 
 
 class LocalBackend(Backend):

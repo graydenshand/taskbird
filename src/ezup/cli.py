@@ -1,4 +1,3 @@
-import os
 import threading
 from dataclasses import dataclass
 from functools import cached_property
@@ -6,12 +5,13 @@ from pathlib import Path
 
 import click
 
-from ezup import Pool, TaskRun
+from ezup import Pool
+from ezup._backend import BACKENDS, make_backend
 from ezup._backend.abc import Backend, BackendError
 from ezup._config import configured_app, find_project_root, load_app
 from ezup._images import ImageError
-from ezup._runs import utcnow
-from ezup._scheduler import Scheduler
+from ezup._scheduler import Scheduler, find_task_pool
+from ezup._scheduler import enqueue as enqueue_run
 from ezup._worker import Worker
 
 
@@ -38,19 +38,6 @@ class Project:
         raise click.UsageError(f"No pool named {name!r}.")
 
 
-def make_backend(name: str, root: Path) -> Backend:
-    if name == "aws":
-        from ezup._backend.aws import AWSBackend
-
-        # Deployed containers are told their stack; anywhere else, look it up
-        if "EZUP_STACK" in os.environ:
-            return AWSBackend.from_env()
-        return AWSBackend.from_stack(root)
-    from ezup._backend.local import LocalBackend
-
-    return LocalBackend(root / ".ezup")
-
-
 @click.group()
 @click.option(
     "--app",
@@ -60,7 +47,7 @@ def make_backend(name: str, root: Path) -> Backend:
 @click.option(
     "--backend",
     envvar="EZUP_BACKEND",
-    type=click.Choice(["local", "aws"]),
+    type=click.Choice(BACKENDS),
     default="local",
     show_default=True,
 )
@@ -107,23 +94,28 @@ def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
 @click.pass_obj
 def enqueue(project: Project, task_name: str, pool_name: str | None):
     """Add a run of a task to its pool's queue, outside its schedule."""
-    pools = [project.pool(pool_name)] if pool_name else project.pools
-    matches = [pool for pool in pools if any(task.name == task_name for task in pool.tasks)]
-    if not matches:
-        raise click.UsageError(f"No task named {task_name!r}.")
-    if len(matches) > 1:
-        names = ", ".join(pool.pool_name for pool in matches)
-        raise click.UsageError(f"Task {task_name!r} is in several pools ({names}); pass --pool.")
-    pool = matches[0]
-    run = TaskRun.new(pool.pool_name, task_name, utcnow())
+    if pool_name:
+        project.pool(pool_name)  # a clear error for a pool that doesn't exist
     try:
-        queue = project.backend.queue(pool.pool_name)
+        pool = find_task_pool(project.pools, task_name, pool_name)
+    except LookupError as e:
+        raise click.UsageError(str(e)) from e
+    try:
+        run = enqueue_run(project.backend, pool, task_name)
     except BackendError as e:
         raise click.ClickException(str(e)) from e
-    project.backend.run_store.put(run)
-    queue.put(run)
-    project.backend.wake(pool, 1)
     click.echo(f"Queued {pool.pool_name}/{task_name} as {run.run_id}")
+
+
+@cli.command()
+@click.option("--port", default=8642, show_default=True)
+@click.option("--no-browser", is_flag=True, help="Don't open the UI in a browser.")
+@click.pass_obj
+def ui(project: Project, port: int, no_browser: bool):
+    """Serve a local web UI for browsing runs and triggering tasks."""
+    from ezup._ui import serve
+
+    serve(project, port=port, open_browser=not no_browser)
 
 
 def _require_cloud(project: Project, command: str):

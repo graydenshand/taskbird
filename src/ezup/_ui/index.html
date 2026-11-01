@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ezup</title>
+<style>
+  :root {
+    --bg: #fafafa; --panel: #ffffff; --fg: #1c1c1e; --muted: #6b6b73; --border: #e4e4e7;
+    --hover: #f4f4f5; --accent: #2f6fde;
+    --ok: #1f8a4c; --fail: #c93636; --run: #2f6fde; --queued: #8a8a93;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111113; --panel: #18181b; --fg: #ececee; --muted: #9a9aa3; --border: #2a2a2f;
+      --hover: #222227; --accent: #6b9cf0;
+      --ok: #4cc27f; --fail: #f0706b; --run: #6b9cf0; --queued: #8a8a93;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .badge { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .spacer { flex: 1; }
+  #status { font-size: 12px; color: var(--muted); }
+  #status.error { color: var(--fail); }
+  select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  button:hover { background: var(--hover); }
+  button:disabled { opacity: .5; cursor: default; }
+  main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 53px); }
+  aside { border-right: 1px solid var(--border); padding: 16px; overflow: auto; }
+  section { padding: 16px 20px; overflow: auto; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  .pool { margin-bottom: 18px; }
+  .pool-head { display: flex; align-items: center; gap: 8px; padding: 2px 8px; margin: 0 0 6px; border-radius: 6px; cursor: pointer; }
+  .pool-head:hover { background: var(--hover); }
+  .pool-head.selected { background: var(--hover); outline: 1px solid var(--border); }
+  .pool-head h2 { margin: 0; }
+  .pool-meta { font-size: 12px; color: var(--muted); margin: -2px 8px 6px; }
+  .tag { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px dashed var(--border); border-radius: 999px; padding: 0 7px; font-family: system-ui, sans-serif; text-transform: none; letter-spacing: 0; }
+  .task.deleted .name { color: var(--muted); }
+  td .tag { margin-left: 8px; }
+  .task { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+  .task:hover { background: var(--hover); }
+  .task.selected { background: var(--hover); outline: 1px solid var(--border); }
+  .task .name { font-family: var(--mono); font-size: 13px; }
+  .task .sched { font-size: 12px; color: var(--muted); }
+  .task button { margin-left: auto; font-size: 12px; padding: 1px 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--border); }
+  .dot.succeeded { background: var(--ok); } .dot.failed { background: var(--fail); }
+  .dot.running { background: var(--run); animation: pulse 1.2s infinite; } .dot.queued { background: var(--queued); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .stats { display: flex; gap: 10px; margin-bottom: 16px; }
+  .stat { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+  .stat.active { border-color: var(--accent); }
+  .stat .label { font-size: 12px; color: var(--muted); }
+  .stat .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
+  .chip { background: var(--hover); border-radius: 999px; padding: 1px 4px 1px 10px; color: var(--fg); font-family: var(--mono); font-size: 12px; }
+  .chip button { border: 0; background: none; padding: 0 4px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; }
+  td { font-variant-numeric: tabular-nums; }
+  tbody tr.run { cursor: pointer; }
+  tbody tr.run:hover { background: var(--hover); }
+  .status { display: inline-flex; align-items: center; gap: 6px; }
+  .mono { font-family: var(--mono); font-size: 13px; }
+  .muted { color: var(--muted); }
+  tr.detail td { white-space: normal; background: var(--bg); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 4px 0; font-size: 13px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: var(--mono); font-size: 12px; }
+  pre { margin: 8px 0 4px; padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; color: var(--fail); font-size: 12px; overflow: auto; max-height: 360px; }
+  pre.log { color: var(--fg); max-height: 480px; white-space: pre-wrap; word-break: break-word; }
+  .log-label { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .deploy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
+  .deploy .name { font-family: var(--mono); font-weight: 600; }
+  .deploy .sep { color: var(--border); }
+  .deploy .note { flex-basis: 100%; color: var(--muted); }
+  .deploy .note.warn { color: var(--fail); }
+  code { font-family: var(--mono); font-size: 12px; background: var(--hover); border-radius: 4px; padding: 1px 5px; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="project"></h1>
+  <select id="env" title="Environment"></select>
+  <span class="spacer"></span>
+  <span id="status">Loading…</span>
+  <select id="window" title="Time window">
+    <option value="1">Last hour</option>
+    <option value="6">Last 6 hours</option>
+    <option value="24" selected>Last 24 hours</option>
+    <option value="168">Last 7 days</option>
+  </select>
+</header>
+<main>
+  <aside id="pools"></aside>
+  <section>
+    <div class="deploy" id="deploy" hidden></div>
+    <div class="stats" id="stats"></div>
+    <div class="toolbar" id="toolbar"></div>
+    <table>
+      <thead><tr><th>Status</th><th>Task</th><th>Scheduled</th><th>Waited</th><th>Duration</th><th>Run</th></tr></thead>
+      <tbody id="runs"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const POLL_MS = 5000;
+const TERMINAL = new Set(["succeeded", "failed"]);
+// logs: run id -> { text, final }; text is null when nothing was saved
+// pool / task: the sidebar filter, a pool name or a "pool/task" key (at most one is set)
+// env: the backend shown; deployment: its /api/deployment answer (cloud backends only)
+const state = {
+  project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
+  open: new Set(), logs: new Map(),
+};
+const DEPLOY_POLL_MS = 30000;
+const DEPLOY_POLL_BUSY_MS = 5000;  // while a deploy is in progress
+const withEnv = (path) => `${path}${path.includes("?") ? "&" : "?"}backend=${encodeURIComponent(state.env)}`;
+// Cloud environments with nothing deployed have no runs to show or queues to use
+// (or that can't be reached right now)
+const notDeployed = () => state.deployment?.cloud && !state.deployment.deployed;
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== null && v !== undefined && v !== false) node.setAttribute(k, v);
+  }
+  return fill(node, ...children);
+}
+
+/** Replace a node's children; nested arrays are flattened and null / undefined skipped. */
+function fill(node, ...children) {
+  node.replaceChildren(...children.flat(Infinity).filter((c) => c !== null && c !== undefined));
+  return node;
+}
+
+const taskKey = (pool, task) => `${pool}/${task}`;
+
+function fmtDuration(ms) {
+  if (ms === null || ms < 0) return "—";
+  const s = ms / 1000;
+  if (s < 1) return `${Math.round(ms)}ms`;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${Math.round(s % 60)}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function fmtAgo(iso) {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return new Date(iso).toLocaleString();
+}
+
+const span = (a, b) => (a && b ? new Date(b) - new Date(a) : null);
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error || response.statusText);
+  return body;
+}
+
+// Pool names can't contain "/", so a task key splits back unambiguously
+const splitTaskKey = (key) => { const i = key.indexOf("/"); return [key.slice(0, i), key.slice(i + 1)]; };
+
+/** The app's pools and tasks, plus any that runs show existed but the app no longer defines. */
+function sidebarPools() {
+  const pools = state.project.pools.map((pool) => ({
+    ...pool, deleted: false, tasks: pool.tasks.map((task) => ({ ...task, deleted: false })),
+  }));
+  const byName = new Map(pools.map((pool) => [pool.name, pool]));
+  const seen = state.runs.map((run) => [run.pool, run.task]);
+  // Keep the current filter listed even if the window no longer has runs for it
+  if (state.task) seen.push(splitTaskKey(state.task));
+  if (state.pool) seen.push([state.pool, null]);
+  for (const [poolName, taskName] of seen) {
+    let pool = byName.get(poolName);
+    if (!pool) {
+      pool = { name: poolName, deleted: true, tasks: [] };
+      byName.set(poolName, pool);
+      pools.push(pool);
+    }
+    if (taskName !== null && !pool.tasks.some((task) => task.name === taskName)) {
+      pool.tasks.push({ name: taskName, schedule: [], deleted: true });
+    }
+  }
+  return pools;
+}
+
+const poolDeleted = (poolName) => !state.project.pools.some((pool) => pool.name === poolName);
+const taskDeleted = (poolName, taskName) =>
+  !state.project.pools.some((pool) => pool.name === poolName && pool.tasks.some((task) => task.name === taskName));
+const deletedTag = (title) => el("span", { class: "tag", title }, "deleted");
+
+function renderPools() {
+  const latest = {};
+  for (const run of state.runs) {  // newest first, so the first seen is the latest
+    const key = taskKey(run.pool, run.task);
+    latest[key] ??= run;
+  }
+  $("pools").replaceChildren(...sidebarPools().map((pool) => el("div", { class: "pool" },
+    el("div", {
+        class: `pool-head${state.pool === pool.name ? " selected" : ""}`,
+        title: "Show this pool's runs",
+        onclick: () => { state.pool = state.pool === pool.name ? null : pool.name; state.task = null; render(); },
+      },
+      el("h2", {}, pool.name),
+      pool.deleted ? deletedTag("No longer defined by the app; known from its runs") : null),
+    pool.deleted ? null : el("div", { class: "pool-meta" },
+      `${pool.cpu} vCPU · ${pool.memory} GB · ${pool.min_workers}–${pool.max_workers} workers`),
+    pool.tasks.map((task) => {
+      const key = taskKey(pool.name, task.name);
+      const last = latest[key];
+      return el("div", {
+          class: `task${state.task === key ? " selected" : ""}${task.deleted ? " deleted" : ""}`,
+          title: last ? `Last run ${last.status} ${fmtAgo(last.queued_at)}` : "No runs in this window",
+          onclick: () => { state.task = state.task === key ? null : key; state.pool = null; render(); },
+        },
+        el("span", { class: `dot ${last ? last.status : ""}` }),
+        el("div", {},
+          el("div", { class: "name" }, task.name),
+          el("div", { class: "sched" }, task.deleted ? "no longer defined" : task.schedule.join(", ") || "manual")),
+        task.deleted
+          ? (pool.deleted ? null : deletedTag("No longer defined by the app; known from its runs"))
+          : el("button", { title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a run now", disabled: notDeployed(), onclick: (e) => { e.stopPropagation(); runNow(pool.name, task.name, e.target); } }, "Run"));
+    }))));
+}
+
+function filteredRuns() {
+  return state.runs.filter((run) =>
+    (!state.task || taskKey(run.pool, run.task) === state.task) &&
+    (!state.pool || run.pool === state.pool));
+}
+
+function renderStats() {
+  const runs = filteredRuns();
+  const count = (s) => runs.filter((r) => r.status === s).length;
+  const stats = [
+    [null, "Runs", runs.length],
+    ["succeeded", "Succeeded", count("succeeded")],
+    ["failed", "Failed", count("failed")],
+    ["running", "Running", count("running")],
+    ["queued", "Queued", count("queued")],
+  ];
+  $("stats").replaceChildren(...stats.map(([status, label, value]) =>
+    el("div", { class: `stat${state.status === status ? " active" : ""}`, onclick: () => { state.status = status; render(); } },
+      el("div", { class: "label" }, status ? el("span", { class: "status" }, el("span", { class: `dot ${status}` }), label) : label),
+      el("div", { class: "value" }, value))));
+}
+
+function renderToolbar() {
+  const chips = [];
+  if (state.pool) chips.push(el("span", { class: "chip" }, `pool ${state.pool}`, poolDeleted(state.pool) ? " (deleted)" : "", el("button", { title: "Clear", onclick: () => { state.pool = null; render(); } }, "×")));
+  if (state.task) chips.push(el("span", { class: "chip" }, state.task, taskDeleted(...splitTaskKey(state.task)) ? " (deleted)" : "", el("button", { title: "Clear", onclick: () => { state.task = null; render(); } }, "×")));
+  if (state.status) chips.push(el("span", { class: "chip" }, state.status, el("button", { title: "Clear", onclick: () => { state.status = null; render(); } }, "×")));
+  $("toolbar").replaceChildren(...(chips.length ? ["Filtered by", ...chips] : []));
+}
+
+function detailRow(run) {
+  const fields = [
+    ["Run id", run.run_id], ["Pool", run.pool], ["Scheduled for", run.scheduled_for],
+    ["Queued at", run.queued_at], ["Started at", run.started_at], ["Finished at", run.finished_at],
+  ];
+  return el("tr", { class: "detail" }, el("td", { colspan: 6 },
+    el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")])),
+    logBlock(run)));
+}
+
+function logBlock(run) {
+  const log = state.logs.get(run.run_id);
+  if (!log) return el("div", { class: "log-label" }, "Loading output…");
+  if (log.text === null) {
+    // Runs from before log capture, or still waiting for their first save
+    const note = run.status === "queued" ? "Not started yet." : run.status === "running" ? "No output yet." : "No output saved.";
+    return [el("div", { class: "log-label" }, note), run.error ? el("pre", {}, run.error) : null];
+  }
+  if (!log.text) return el("div", { class: "log-label" }, run.status === "running" ? "No output yet." : "No output.");
+  const pre = el("pre", { class: "log", "data-run": run.run_id }, log.text);
+  // Follow live output unless the reader scrolled up; otherwise keep their place
+  const prev = scrollPositions.get(run.run_id);
+  requestAnimationFrame(() => {
+    pre.scrollTop = !log.final && (!prev || prev.atBottom) ? pre.scrollHeight : prev?.top ?? 0;
+  });
+  return [el("div", { class: "log-label" }, run.status === "running" ? "Output (live)" : "Output"), pre];
+}
+
+async function loadLog(run) {
+  const cached = state.logs.get(run.run_id);
+  if (cached?.final) return;
+  const final = TERMINAL.has(run.status);  // status read before the log, so a final log is complete
+  let text = null;
+  const response = await fetch(withEnv(`/api/runs/${run.run_id}/log`));
+  if (response.ok) text = await response.text();
+  else if (response.status !== 404) throw new Error(`Couldn't load output (${response.status})`);
+  state.logs.set(run.run_id, { text, final: final && text !== null });
+}
+
+async function loadOpenLogs() {
+  const open = state.runs.filter((run) => state.open.has(run.run_id));
+  await Promise.all(open.map(loadLog));
+}
+
+let scrollPositions = new Map();
+
+function renderRuns() {
+  scrollPositions = new Map([...document.querySelectorAll("pre.log")].map((pre) => [pre.dataset.run, {
+    top: pre.scrollTop, atBottom: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4,
+  }]));
+  const runs = filteredRuns().filter((run) => !state.status || run.status === state.status);
+  if (!runs.length) {
+    const message = state.deployment?.error ? `Couldn't load runs from ${state.env}.`
+      : notDeployed() ? `Nothing is deployed to ${state.env} yet.` : "No runs in this window.";
+    $("runs").replaceChildren(el("tr", {}, el("td", { colspan: 6, class: "empty" }, message)));
+    return;
+  }
+  const now = new Date().toISOString();
+  $("runs").replaceChildren(...runs.flatMap((run) => {
+    const open = state.open.has(run.run_id);
+    const toggle = () => {
+      if (open) state.open.delete(run.run_id);
+      else {
+        state.open.add(run.run_id);
+        loadLog(run).then(renderRuns, (e) => setStatus(e.message, true));
+      }
+      renderRuns();
+    };
+    const row = el("tr", { class: "run", onclick: toggle },
+      el("td", {}, el("span", { class: "status" }, el("span", { class: `dot ${run.status}` }), run.status)),
+      el("td", { class: "mono" }, run.task,
+        taskDeleted(run.pool, run.task) ? deletedTag("No longer defined by the app") : null),
+      el("td", { title: new Date(run.scheduled_for).toLocaleString() }, fmtAgo(run.scheduled_for)),
+      el("td", {}, fmtDuration(span(run.queued_at, run.started_at ?? (run.status === "queued" ? now : null)))),
+      el("td", {}, fmtDuration(span(run.started_at, run.finished_at ?? (run.status === "running" ? now : null)))),
+      el("td", { class: "mono muted" }, run.run_id.slice(-8)));
+    return open ? [row, detailRow(run)] : [row];
+  }));
+}
+
+function render() {
+  renderPools();
+  renderStats();
+  renderToolbar();
+  renderRuns();
+}
+
+function setStatus(text, error = false) {
+  $("status").textContent = text;
+  $("status").className = error ? "error" : "";
+}
+
+function renderDeployment() {
+  const d = state.deployment;
+  const box = $("deploy");
+  box.hidden = !d?.cloud;
+  if (!d?.cloud) return;
+  const sep = () => el("span", { class: "sep" }, "|");
+  const cmd = el("code", {}, `ezup --backend ${state.env} deploy`);
+  if (d.error) {
+    fill(box, 
+      el("span", { class: "dot failed" }),
+      el("span", {}, `Couldn't reach ${state.env}`),
+      el("div", { class: "note warn" }, d.error));
+    return;
+  }
+  if (!d.deployed) {
+    const failed = d.status === "ROLLBACK_COMPLETE";
+    fill(box, 
+      el("span", { class: `dot ${failed ? "failed" : ""}` }),
+      el("span", { class: "name" }, d.name),
+      sep(), el("span", {}, failed ? "Creation failed" : "Not deployed"),
+      el("div", { class: "note" }, failed ? "Fix the error and deploy again with " : "Deploy it with ", cmd, "."));
+    return;
+  }
+  const dot = d.in_progress ? "running" : d.failed ? "failed" : "succeeded";
+  let note = null;
+  if (d.in_progress) note = el("div", { class: "note" }, "A deploy is in progress.");
+  else if (d.failed) note = el("div", { class: "note warn" }, "The last deploy failed and was rolled back; the previous version is still running.");
+  else if (d.current === false) note = el("div", { class: "note warn" }, "Your local code has changed since this deploy. Update it with ", cmd, ".");
+  else if (d.current === null) note = el("div", { class: "note" }, "Can't tell whether this deploy matches your local code (it predates source tracking, or this isn't a git repository).");
+  const digest = d.image?.split("@")[1];
+  fill(box, 
+    el("span", { class: `dot ${dot}` }),
+    el("span", { class: "name" }, d.name),
+    sep(), el("span", { class: "mono" }, d.status),
+    d.updated_at ? [sep(), el("span", { title: new Date(d.updated_at).toLocaleString() }, `deployed ${fmtAgo(d.updated_at)}`)] : null,
+    digest ? [sep(), el("span", { class: "mono muted", title: d.image }, digest.slice(0, 19))] : null,
+    d.current ? [sep(), el("span", { class: "muted" }, "matches local code")] : null,
+    note);
+}
+
+let deployTimer = null;
+
+async function refreshDeployment() {
+  clearTimeout(deployTimer);
+  const env = state.env;
+  try {
+    const d = await api(withEnv("/api/deployment"));
+    if (env !== state.env) return;  // switched while this was loading
+    state.deployment = d;
+    renderDeployment();
+  } catch (e) {
+    if (env !== state.env) return;
+    // Only cloud environments can fail here, e.g. with expired credentials
+    state.deployment = { cloud: true, error: e.message };
+    renderDeployment();
+  }
+  if (state.deployment?.cloud) {
+    deployTimer = setTimeout(refreshDeployment, state.deployment.in_progress ? DEPLOY_POLL_BUSY_MS : DEPLOY_POLL_MS);
+  }
+}
+
+async function refresh() {
+  const env = state.env;
+  try {
+    let runs = [];
+    if (!notDeployed()) ({ runs } = await api(withEnv(`/api/runs?hours=${$("window").value}`)));
+    if (env !== state.env) return;  // switched while this was loading
+    state.runs = runs;
+    await loadOpenLogs();
+    render();
+    setStatus(`Updated ${new Date().toLocaleTimeString()}`);
+  } catch (e) {
+    setStatus(e.message, true);
+  }
+}
+
+async function switchEnv(env) {
+  state.env = env;
+  $("env").value = env;
+  const url = new URL(location);
+  url.searchParams.set("env", env);
+  history.replaceState(null, "", url);
+  // Runs and logs belong to one environment; filters carry over
+  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map() });
+  render();
+  renderDeployment();
+  setStatus("Loading…");
+  await refreshDeployment();
+  await refresh();
+}
+
+async function runNow(pool, task, button) {
+  button.disabled = true;
+  try {
+    await api("/api/enqueue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pool, task, backend: state.env }),
+    });
+    await refresh();
+  } catch (e) {
+    setStatus(`Couldn't queue ${task}: ${e.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function main() {
+  state.project = await api("/api/project");
+  document.title = `${state.project.app} · ezup`;
+  $("project").textContent = state.project.app;
+  $("project").title = `Project ${state.project.name}`;
+  const names = state.project.backends.map((b) => b.name);
+  $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
+  $("env").addEventListener("change", (e) => switchEnv(e.target.value));
+  $("window").addEventListener("change", refresh);
+  const requested = new URL(location).searchParams.get("env");
+  await switchEnv(names.includes(requested) ? requested : state.project.backend);
+  setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+}
+
+main().catch((e) => setStatus(e.message, true));
+</script>
+</body>
+</html>

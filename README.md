@@ -7,6 +7,23 @@ altnames:
 - py-task
 - rythym
 
+Demo project ideas:
+
+- News aggregator (weekly summary of news)
+- Real estate report (monthly summary of new listings)
+- Daily inspiration
+- Reminders
+
+## Monitoring
+
+```sh
+ezup ui                  # browse run history for the local backend
+ezup --backend aws ui    # ... or a deployment, using your own AWS credentials
+```
+
+Serves a page on localhost that lists recent runs, shows their errors, and can
+queue a task outside its schedule. Nothing extra is deployed for it.
+
 ## Deploying to AWS
 
 ```sh

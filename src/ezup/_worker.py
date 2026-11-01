@@ -2,6 +2,7 @@ import traceback
 
 from ezup import Pool
 from ezup._backend.abc import Backend
+from ezup._logs import capture
 
 
 class Worker:
@@ -21,13 +22,17 @@ class Worker:
         with self.backend.running():
             run = message.run.started()
             self.run_store.put(run)
-            try:
-                # Inside the try: a task renamed or removed since the run was queued fails the run
-                self.pool.get_task(run.task).func()
-            except Exception:
-                run = run.failed(traceback.format_exc())
-            else:
-                run = run.succeeded()
+            # The log is saved before the final status, so a finished run's log is complete
+            with capture(lambda text: self.run_store.put_log(run.run_id, text)) as log:
+                try:
+                    # Inside the try: a task renamed or removed since the run was queued fails the run
+                    self.pool.get_task(run.task).func()
+                except Exception:
+                    error = traceback.format_exc()
+                    log.write(error)
+                    run = run.failed(error)
+                else:
+                    run = run.succeeded()
             self.run_store.put(run)
             self.queue.ack(message)
 

@@ -11,6 +11,7 @@ a queue per pool and a run store.
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 
 from ezup import Pool, TaskRun
 
@@ -25,6 +26,20 @@ class Message:
 
     run: TaskRun
     receipt: str
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """What a cloud provider reports about a project's deployment."""
+
+    name: str  # e.g. the CloudFormation stack
+    deployed: bool
+    status: str | None = None  # the provider's own wording, e.g. UPDATE_COMPLETE
+    in_progress: bool = False
+    failed: bool = False  # the last change didn't go through
+    updated_at: datetime | None = None
+    image: str | None = None
+    source: str | None = None  # source_fingerprint() of the deployed code
 
 
 class Queue(ABC):
@@ -53,6 +68,22 @@ class RunStore(ABC):
     @abstractmethod
     def get(self, run_id: str) -> TaskRun | None:
         """Fetch a run record."""
+
+    @abstractmethod
+    def put_log(self, run_id: str, text: str) -> None:
+        """Create or overwrite a run's captured output."""
+
+    @abstractmethod
+    def get_log(self, run_id: str) -> str | None:
+        """A run's captured output, if any has been saved."""
+
+    @abstractmethod
+    def list_ids(self, since: datetime) -> list[str]:
+        """Ids of runs created at or after `since`, oldest first.
+
+        Only ids, because listing is cheap and fetching every record isn't:
+        callers fetch the ones they need, and can cache finished runs.
+        """
 
 
 class Backend(ABC):

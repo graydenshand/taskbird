@@ -18,8 +18,22 @@ class Status(StrEnum):
     FAILED = "failed"
 
 
+TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED})
+"""Statuses a run never leaves, so their records can be cached."""
+
+
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def run_id_floor(t: datetime) -> str:
+    """A string that sorts before the id of every run created at or after `t`.
+
+    uuid7 ids start with a 48-bit millisecond timestamp, so listing ids that
+    sort after this finds the runs created since `t`.
+    """
+    stamp = f"{int(t.timestamp() * 1000):012x}"
+    return f"{stamp[:8]}-{stamp[8:]}"
 
 
 @dataclass(frozen=True)

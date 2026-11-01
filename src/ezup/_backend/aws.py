@@ -1,6 +1,7 @@
 """AWS deployment: one CloudFormation stack per project.
 
-- S3 bucket: run records (runs/<run_id>.json) and scheduler state
+- S3 bucket: run records (runs/<run_id>.json), their output
+  (logs/<run_id>.log) and scheduler state
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
@@ -38,10 +39,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 from ezup import Pool, TaskRun
 from ezup._config import ezup_config, project_name
 from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
-from ezup._runs import utcnow
+from ezup._runs import run_id_floor, utcnow
+from ezup._source import source_fingerprint
 from ezup._scheduler import Scheduler
 
-from .abc import Backend, BackendError, Message, Queue, RunStore
+from .abc import Backend, BackendError, Deployment, Message, Queue, RunStore
 
 # How ECS and Lambda spell each Docker platform; both run either architecture
 ECS_ARCHITECTURES = {LINUX_ARM64: "ARM64", LINUX_AMD64: "X86_64"}
@@ -63,6 +65,8 @@ QUEUED_METRIC = "Queued"
 MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue")
 
 RUNS_PREFIX = "runs/"
+# Outside runs/, so listing runs doesn't list logs too
+LOGS_PREFIX = "logs/"
 LAST_TICK_KEY = "scheduler/last_tick"
 
 
@@ -130,6 +134,33 @@ class S3RunStore(RunStore):
         except self.s3.exceptions.NoSuchKey:
             return None
         return TaskRun.from_json(response["Body"].read().decode())
+
+    def put_log(self, run_id: str, text: str) -> None:
+        self.s3.put_object(
+            Bucket=self.bucket,
+            Key=f"{LOGS_PREFIX}{run_id}.log",
+            Body=text.encode(),
+            ContentType="text/plain; charset=utf-8",
+        )
+
+    def get_log(self, run_id: str) -> str | None:
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=f"{LOGS_PREFIX}{run_id}.log")
+        except self.s3.exceptions.NoSuchKey:
+            return None
+        return response["Body"].read().decode()
+
+    def list_ids(self, since: datetime) -> list[str]:
+        # Keys list in ascending order and run ids sort by creation time, so
+        # StartAfter skips straight to `since` instead of listing all history
+        pages = self.s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=RUNS_PREFIX, StartAfter=RUNS_PREFIX + run_id_floor(since)
+        )
+        return [
+            obj["Key"].removeprefix(RUNS_PREFIX).removesuffix(".json")
+            for page in pages
+            for obj in page.get("Contents", [])
+        ]
 
 
 class AWSBackend(Backend):
@@ -706,7 +737,14 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
     return resources
 
 
-def build_template(stack: str, app: str, pools: list[Pool], image: Image, network: Network) -> dict:
+def build_template(
+    stack: str,
+    app: str,
+    pools: list[Pool],
+    image: Image,
+    network: Network,
+    source: str | None = None,
+) -> dict:
     """The CloudFormation template for a project."""
     if len(f"{stack}-scheduler") > 64:
         raise DeployError(f"Project name is too long; {stack!r} must be at most 54 characters.")
@@ -851,7 +889,12 @@ def build_template(stack: str, app: str, pools: list[Pool], image: Image, networ
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"ezup deployment of {stack}",
         "Resources": resources,
-        "Outputs": {"Bucket": {"Value": {"Ref": "Bucket"}}},
+        "Outputs": {
+            "Bucket": {"Value": {"Ref": "Bucket"}},
+            # Read back by `ezup ui` to show what's deployed
+            "Image": {"Value": image.uri},
+            **({"Source": {"Value": source}} if source else {}),
+        },
     }
 
 
@@ -975,9 +1018,34 @@ def deploy(root: Path, app: str, pools: list[Pool]):
         stack = stack_name(root)
         image = push_image(session.client("ecr"), root, stack)
         network = find_network(session.client("ec2"), ezup_config(root).get("aws", {}))
-        template = build_template(stack, app, pools, image, network)
+        template = build_template(stack, app, pools, image, network, source_fingerprint(root))
         apply_stack(session, stack, template)
     print(f"Deployed {stack} ({image.uri}).")
+
+
+def deployment(root: Path) -> Deployment:
+    """The project's stack as CloudFormation reports it."""
+    stack = stack_name(root)
+    with _aws_errors():
+        try:
+            info = boto3.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
+        except ClientError as e:
+            if "does not exist" in str(e):
+                return Deployment(name=stack, deployed=False)
+            raise
+    status = info["StackStatus"]
+    outputs = {output["OutputKey"]: output["OutputValue"] for output in info.get("Outputs", [])}
+    return Deployment(
+        name=stack,
+        # A stack whose creation failed (ROLLBACK_COMPLETE) has no working resources
+        deployed=status not in ("ROLLBACK_COMPLETE", "DELETE_COMPLETE"),
+        status=status,
+        in_progress=status.endswith("_IN_PROGRESS"),
+        failed=status.endswith("_FAILED") or "ROLLBACK" in status,
+        updated_at=info.get("LastUpdatedTime") or info.get("CreationTime"),
+        image=outputs.get("Image"),
+        source=outputs.get("Source"),
+    )
 
 
 def destroy(root: Path):
