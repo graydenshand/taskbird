@@ -8,7 +8,7 @@ import click
 from ezup import Pool
 from ezup._backend import BACKENDS, make_backend
 from ezup._backend.abc import Backend, BackendError
-from ezup._config import configured_app, find_project_root, load_app
+from ezup._config import configured_app, find_project_root, load_app, resolve_name
 from ezup._images import ImageError
 from ezup._scheduler import Scheduler, find_task_pool
 from ezup._scheduler import enqueue as enqueue_run
@@ -19,6 +19,8 @@ from ezup._worker import Worker
 class Project:
     root: Path
     app: str
+    # The --app when one is passed, else the [project] name; names the deployment
+    name: str | None
     pools: list[Pool]
     backend_name: str
 
@@ -27,7 +29,7 @@ class Project:
         # Created on first use: deploying doesn't need one, and the aws backend
         # needs the deployment to exist
         try:
-            return make_backend(self.backend_name, self.root)
+            return make_backend(self.backend_name, self.root, self.name)
         except BackendError as e:
             raise click.ClickException(str(e)) from e
 
@@ -55,6 +57,7 @@ class Project:
 def cli(ctx: click.Context, app: str | None, backend: str):
     """EZUP CLI"""
     root = find_project_root(Path.cwd())
+    name = resolve_name(root, app)
     app = app or configured_app(root)
     if app is None:
         raise click.UsageError(
@@ -62,7 +65,9 @@ def cli(ctx: click.Context, app: str | None, backend: str):
             "or pass --app / EZUP_APP."
         )
     root = root or Path.cwd()
-    ctx.obj = Project(root=root, app=app, pools=load_app(app, root), backend_name=backend)
+    ctx.obj = Project(
+        root=root, app=app, name=name, pools=load_app(app, root), backend_name=backend
+    )
 
 
 @cli.command()
@@ -131,7 +136,7 @@ def deploy(project: Project):
     from ezup._backend import aws
 
     try:
-        aws.deploy(project.root, project.app, project.pools)
+        aws.deploy(project.root, project.name, project.app, project.pools)
     except (ImageError, aws.DeployError) as e:
         raise click.ClickException(str(e)) from e
 
@@ -151,7 +156,7 @@ def destroy(project: Project, yes: bool):
             abort=True,
         )
     try:
-        aws.destroy(project.root)
+        aws.destroy(project.name)
     except aws.DeployError as e:
         raise click.ClickException(str(e)) from e
 

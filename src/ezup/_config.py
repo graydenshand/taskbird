@@ -34,6 +34,18 @@ def project_name(root: Path) -> str:
     return name
 
 
+def resolve_name(root: Path | None, app: str | None) -> str | None:
+    """The project's name: an app passed explicitly, else the [project] name."""
+    if app is not None:
+        return app
+    if root is None:
+        return None
+    try:
+        return project_name(root)
+    except (OSError, ValueError):
+        return None
+
+
 def configured_app(root: Path | None) -> str | None:
     """The `app` module named under [tool.ezup] in pyproject.toml."""
     if root is None:

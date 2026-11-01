@@ -28,7 +28,6 @@ from urllib.parse import parse_qs, urlsplit
 from ezup import Pool, Task, TaskRun
 from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend
 from ezup._backend.abc import Backend, BackendError
-from ezup._config import project_name
 from ezup._runs import TERMINAL, utcnow
 from ezup._source import source_fingerprint
 from ezup._scheduler import enqueue, find_task_pool
@@ -137,7 +136,8 @@ class Environments:
             raise LookupError(f"No backend named {name!r}.")
         with self._lock:
             if name not in self._caches:
-                self._caches[name] = RunCache(make_backend(name, self.project.root))
+                backend = make_backend(name, self.project.root, self.project.name)
+                self._caches[name] = RunCache(backend)
             return self._caches[name]
 
 
@@ -147,12 +147,8 @@ class App:
     def __init__(self, project: "Project"):
         self.project = project
         self.envs = Environments(project)
-        try:
-            name = project_name(project.root)
-        except (ValueError, OSError):
-            name = project.root.name
         self.info = {
-            "name": name,
+            "name": project.name or project.root.name,
             "app": project.app,
             "backend": project.backend_name,
             "backends": [
@@ -164,7 +160,7 @@ class App:
     def deployment(self, backend: str) -> dict:
         if backend not in BACKENDS:
             raise LookupError(f"No backend named {backend!r}.")
-        found = deployment(backend, self.project.root)
+        found = deployment(backend, self.project.name)
         if found is None:
             return {"cloud": False}
         local = source_fingerprint(self.project.root)

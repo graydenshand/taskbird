@@ -37,7 +37,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ezup import Pool, TaskRun
-from ezup._config import ezup_config, project_name
+from ezup._config import ezup_config
 from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from ezup._runs import run_id_floor, utcnow
 from ezup._source import source_fingerprint
@@ -182,9 +182,9 @@ class AWSBackend(Backend):
         return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
 
     @classmethod
-    def from_stack(cls, root: Path) -> "AWSBackend":
+    def from_stack(cls, project: str | None) -> "AWSBackend":
         """The backend for a project's deployment, looked up from outside it."""
-        stack = stack_name(root)
+        stack = stack_name(project)
         with _aws_errors():
             try:
                 outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)
@@ -353,13 +353,14 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
 # Deployment
 
 
-def stack_name(root: Path) -> str:
+def stack_name(project: str | None) -> str:
     """The CloudFormation stack (and ECR repository) name for a project."""
-    try:
-        name = project_name(root)
-    except (FileNotFoundError, ValueError) as e:
-        raise DeployError(f"Deploying needs a pyproject.toml with a [project] name: {e}") from e
-    return "ezup-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if project is None:
+        raise DeployError(
+            "Deploying needs a project name: pass --app, or set a [project] name "
+            "in pyproject.toml."
+        )
+    return "ezup-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
 
 
 def queue_name(stack: str, pool_name: str) -> str:
@@ -1009,13 +1010,13 @@ def _aws_errors():
         raise DeployError(str(e)) from e
 
 
-def deploy(root: Path, app: str, pools: list[Pool]):
+def deploy(root: Path, project: str | None, app: str, pools: list[Pool]):
     """Build and push the project image, then create or update the project's stack."""
     if not pools:
         raise DeployError(f"App {app!r} defines no pools.")
     with _aws_errors():
         session = boto3.Session()
-        stack = stack_name(root)
+        stack = stack_name(project)
         image = push_image(session.client("ecr"), root, stack)
         network = find_network(session.client("ec2"), ezup_config(root).get("aws", {}))
         template = build_template(stack, app, pools, image, network, source_fingerprint(root))
@@ -1023,9 +1024,9 @@ def deploy(root: Path, app: str, pools: list[Pool]):
     print(f"Deployed {stack} ({image.uri}).")
 
 
-def deployment(root: Path) -> Deployment:
+def deployment(project: str | None) -> Deployment:
     """The project's stack as CloudFormation reports it."""
-    stack = stack_name(root)
+    stack = stack_name(project)
     with _aws_errors():
         try:
             info = boto3.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
@@ -1048,12 +1049,12 @@ def deployment(root: Path) -> Deployment:
     )
 
 
-def destroy(root: Path):
+def destroy(project: str | None):
     """Delete the project's stack, its run history bucket and its image repository."""
     with _aws_errors():
         session = boto3.Session()
         cfn = session.client("cloudformation")
-        stack = stack_name(root)
+        stack = stack_name(project)
         if _stack_status(cfn, stack) is not None:
             print(f"Deleting stack {stack}...")
             _delete_stack(session, stack)
