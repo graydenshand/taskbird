@@ -41,7 +41,7 @@ from ezup._config import ezup_config
 from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from ezup._runs import run_id_floor, utcnow
 from ezup._source import source_fingerprint
-from ezup._scheduler import Scheduler
+from ezup._scheduler import Scheduler, downstream
 
 from .abc import Backend, BackendError, Deployment, Message, Queue, RunStore
 
@@ -546,7 +546,43 @@ def _scale_out_steps(max_workers: int) -> list[dict]:
     return steps
 
 
-def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env: dict) -> dict:
+def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
+    """What a worker needs to queue and wake runs in `targets`, for run_after."""
+    if not targets:
+        return []
+    return [
+        {
+            "Effect": "Allow",
+            "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
+            "Resource": [
+                {"Fn::GetAtt": [f"{logical_id(target.pool_name)}Queue", "Arn"]}
+                for target in targets
+            ],
+        },
+        {
+            "Effect": "Allow",
+            "Action": "cloudwatch:PutMetricData",
+            "Resource": "*",
+            "Condition": {"StringEquals": {"cloudwatch:namespace": METRIC_NAMESPACE}},
+        },
+        {
+            "Effect": "Allow",
+            "Action": ["ecs:DescribeServices", "ecs:UpdateService"],
+            "Resource": [
+                _sub(
+                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}"
+                    f":service/{stack}/{target.pool_name}"
+                )
+                for target in targets
+            ],
+        },
+    ]
+
+
+def _pool_resources(
+    stack: str, pool: Pool, image: Image, network: Network, env: dict, targets: list[Pool]
+) -> dict:
+    """A pool's queue, workers and scaling. `targets` are the pools its tasks trigger."""
     id_ = logical_id(pool.pool_name)
     queue = queue_name(stack, pool.pool_name)
     resources = {
@@ -597,6 +633,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                                     ":task/${Cluster}/*"
                                 ),
                             },
+                            *_trigger_statements(stack, targets),
                         ],
                     )
                 ],
@@ -885,7 +922,11 @@ def build_template(
         },
     }
     for pool in pools:
-        resources |= _pool_resources(stack, pool, image, network, env)
+        triggered = {
+            target.pool_name for task in pool.tasks for target, _ in downstream(pools, task)
+        }
+        targets = [target for target in pools if target.pool_name in triggered]
+        resources |= _pool_resources(stack, pool, image, network, env, targets)
     return {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"ezup deployment of {stack}",

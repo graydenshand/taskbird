@@ -1,15 +1,22 @@
+import sys
 import traceback
 
-from ezup import Pool
+from ezup import Pool, Status, TaskRun
 from ezup._backend.abc import Backend
 from ezup._logs import capture
+from ezup._scheduler import downstream, enqueue
 
 
 class Worker:
-    """Pulls runs off one pool's queue and executes them, one at a time."""
+    """Pulls runs off one pool's queue and executes them, one at a time.
 
-    def __init__(self, backend: Backend, pool: Pool):
+    `pools` is every pool in the project, so runs that succeed can queue their
+    `run_after` tasks wherever those live.
+    """
+
+    def __init__(self, backend: Backend, pool: Pool, pools: list[Pool] = ()):
         self.pool = pool
+        self.pools = list(pools) or [pool]
         self.backend = backend
         self.queue = backend.queue(pool.pool_name)
         self.run_store = backend.run_store
@@ -34,7 +41,26 @@ class Worker:
                 else:
                     run = run.succeeded()
             self.run_store.put(run)
+            if run.status is Status.SUCCEEDED:
+                # Before the ack: if the worker dies here, the upstream run is
+                # redelivered, so downstream runs are queued at least once
+                self.trigger_downstream(run)
             self.queue.ack(message)
+
+    def trigger_downstream(self, run: TaskRun):
+        """Queue a run of every task with `run_after` set to this run's task."""
+        for pool, task in downstream(self.pools, self.pool.get_task(run.task)):
+            try:
+                queued = enqueue(self.backend, pool, task.name, triggered_by=run.run_id)
+            except Exception:
+                # The upstream run still succeeded; one failed enqueue shouldn't stop the rest
+                print(
+                    f"Couldn't queue {pool.pool_name}/{task.name} after {run.run_id}:",
+                    file=sys.stderr,
+                )
+                traceback.print_exc()
+            else:
+                print(f"Queued {pool.pool_name}/{task.name} as {queued.run_id} after {run.run_id}")
 
     def loop(self):
         """Poll the queue and execute runs in a loop."""

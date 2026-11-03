@@ -14,6 +14,41 @@ Demo project ideas:
 - Daily inspiration
 - Reminders
 
+## When to use `run_after`
+
+`run_after` is for a task that **consumes** another task's output, not for
+splitting one job into steps. A good fit is a dataset and the report that reads
+it:
+
+```python
+@pool.task(run_every=timedelta(hours=1))
+def ingest_listings():
+    ...  # update the listings dataset
+
+
+@pool.task(run_after=ingest_listings)
+def listings_report():
+    ...  # rebuild the report from the latest dataset
+```
+
+Every successful run of the upstream task queues one run of the downstream task,
+whether the upstream run was scheduled or queued by hand. Failed runs queue
+nothing. The upstream task can be in another pool, but it must be defined first.
+
+To decide, ask whether the downstream task makes sense on its own: something
+you'd run manually, hand to someone else to own, or delete without touching the
+upstream task. If it does, use `run_after`. If it's really "step 2 of the same
+job", put it in the same function.
+
+Avoid chaining `run_after` into a pipeline (`fetch → transcribe → summarize`).
+Each step would write its output to storage just for the next step to read it
+back. The job's status would be split across several run records. A failure
+partway through would leave half-finished state that no task owns. One task per
+unit of work keeps retries and run history simple.
+
+The exception is when steps need very different hardware. In that case, a small
+task on a cheap pool can enqueue the heavy work onto a bigger pool.
+
 ## Monitoring
 
 ```sh

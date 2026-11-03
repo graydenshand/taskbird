@@ -27,15 +27,24 @@ def due_at(task: Task, since: datetime, now: datetime) -> datetime | None:
     return None
 
 
-def enqueue(backend: Backend, pool: Pool, task_name: str) -> TaskRun:
+def enqueue(
+    backend: Backend, pool: Pool, task_name: str, triggered_by: str | None = None
+) -> TaskRun:
     """Queue a run of a task right away, outside its schedule."""
     pool.get_task(task_name)  # KeyError for unknown tasks, before anything is written
     queue = backend.queue(pool.pool_name)
-    run = TaskRun.new(pool.pool_name, task_name, utcnow())
+    run = TaskRun.new(pool.pool_name, task_name, utcnow(), triggered_by)
     backend.run_store.put(run)
     queue.put(run)
     backend.wake(pool, 1)
     return run
+
+
+def downstream(pools: list[Pool], upstream: Task) -> list[tuple[Pool, Task]]:
+    """The tasks with `run_after=upstream`, and their pools, in any pool."""
+    return [
+        (pool, task) for pool in pools for task in pool.tasks if task.run_after is upstream.func
+    ]
 
 
 def find_task_pool(pools: list[Pool], task_name: str, pool_name: str | None = None) -> Pool:

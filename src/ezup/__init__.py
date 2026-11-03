@@ -27,6 +27,8 @@ class Task:
     """A task definition."""
 
     def __init__(self, func, run_every=None, run_after=None, run_once=None):
+        # run_after is the upstream task's function: each time a run of it
+        # succeeds, a run of this task is queued
         self.func = func
         self.name = func.__name__
         self.run_every = run_every
@@ -95,6 +97,13 @@ class Pool:
             if any(task.name == func.__name__ for task in self.tasks):
                 raise ValueError(
                     f"Task {func.__name__!r} is already defined in pool {self.pool_name!r}."
+                )
+            # Upstream tasks must already be defined, which also rules out cycles
+            if run_after is not None and not any(
+                task.func is run_after for pool in POOLS for task in pool.tasks
+            ):
+                raise ValueError(
+                    f"run_after for {func.__name__!r} must be a task function, got {run_after!r}."
                 )
             self.tasks.append(
                 Task(func, run_every=run_every, run_after=run_after, run_once=run_once)

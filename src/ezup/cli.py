@@ -82,7 +82,7 @@ def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
         # Deployments schedule on their own, and a second scheduler would queue runs twice
         raise click.UsageError("--with-scheduler only works with the local backend.")
     pools = [project.pool(name) for name in pool_names] if pool_names else project.pools
-    loops = [Worker(project.backend, pool).loop for pool in pools]
+    loops = [Worker(project.backend, pool, project.pools).loop for pool in pools]
     if with_scheduler:
         loops.append(Scheduler(project.backend, project.pools).loop)
     if not loops:
