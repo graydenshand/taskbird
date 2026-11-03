@@ -72,9 +72,7 @@ class Pool:
         policies: list[str] = (),
     ):
         if not POOL_NAME.fullmatch(pool_name):
-            raise ValueError(
-                f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'."
-            )
+            raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
         if any(pool.pool_name == pool_name for pool in POOLS):
             raise ValueError(f"Pool {pool_name!r} is already defined.")
         if not 0 <= min_workers <= max_workers or max_workers < 1:
@@ -95,19 +93,11 @@ class Pool:
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
             if any(task.name == func.__name__ for task in self.tasks):
-                raise ValueError(
-                    f"Task {func.__name__!r} is already defined in pool {self.pool_name!r}."
-                )
+                raise ValueError(f"Task {func.__name__!r} is already defined in pool {self.pool_name!r}.")
             # Upstream tasks must already be defined, which also rules out cycles
-            if run_after is not None and not any(
-                task.func is run_after for pool in POOLS for task in pool.tasks
-            ):
-                raise ValueError(
-                    f"run_after for {func.__name__!r} must be a task function, got {run_after!r}."
-                )
-            self.tasks.append(
-                Task(func, run_every=run_every, run_after=run_after, run_once=run_once)
-            )
+            if run_after is not None and not any(task.func is run_after for pool in POOLS for task in pool.tasks):
+                raise ValueError(f"run_after for {func.__name__!r} must be a task function, got {run_after!r}.")
+            self.tasks.append(Task(func, run_every=run_every, run_after=run_after, run_once=run_once))
             return func
 
         return decorator

@@ -59,11 +59,7 @@ class RunCache:
         ids = self.backend.run_store.list_ids(utcnow() - timedelta(hours=since_hours))
         ids = ids[-limit:][::-1]
         with self._lock:
-            stale = [
-                run_id
-                for run_id in ids
-                if run_id not in self._runs or self._runs[run_id].status not in TERMINAL
-            ]
+            stale = [run_id for run_id in ids if run_id not in self._runs or self._runs[run_id].status not in TERMINAL]
         fetched = self._pool.map(self.backend.run_store.get, stale)
         with self._lock:
             for run in fetched:
@@ -151,9 +147,7 @@ class App:
             "name": project.name or project.root.name,
             "app": project.app,
             "backend": project.backend_name,
-            "backends": [
-                {"name": backend, "cloud": backend in CLOUD_BACKENDS} for backend in BACKENDS
-            ],
+            "backends": [{"name": backend, "cloud": backend in CLOUD_BACKENDS} for backend in BACKENDS],
             "pools": [_pool_json(pool) for pool in project.pools],
         }
 
@@ -259,7 +253,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 backend = body.get("backend", app.project.backend_name)
                 env = app.envs.runs(backend)
                 run = enqueue(env.backend, pool, body["task"])
-            except (ValueError, KeyError, TypeError):
+            except ValueError, KeyError, TypeError:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "Expected {pool, task}."})
             except LookupError as e:
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})

@@ -42,7 +42,7 @@ def resolve_name(root: Path | None, app: str | None) -> str | None:
         return None
     try:
         return project_name(root)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
 
 

@@ -61,19 +61,14 @@ def cli(ctx: click.Context, app: str | None, backend: str):
     app = app or configured_app(root)
     if app is None:
         raise click.UsageError(
-            "No app configured. Set `app` under [tool.ezup] in pyproject.toml, "
-            "or pass --app / EZUP_APP."
+            "No app configured. Set `app` under [tool.ezup] in pyproject.toml, or pass --app / EZUP_APP."
         )
     root = root or Path.cwd()
-    ctx.obj = Project(
-        root=root, app=app, name=name, pools=load_app(app, root), backend_name=backend
-    )
+    ctx.obj = Project(root=root, app=app, name=name, pools=load_app(app, root), backend_name=backend)
 
 
 @cli.command()
-@click.option(
-    "--pool", "pool_names", multiple=True, help="Only run workers for this pool. Repeatable."
-)
+@click.option("--pool", "pool_names", multiple=True, help="Only run workers for this pool. Repeatable.")
 @click.option("--with-scheduler", is_flag=True, help="Also enqueue runs as they come due.")
 @click.pass_obj
 def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
@@ -151,8 +146,7 @@ def destroy(project: Project, yes: bool):
 
     if not yes:
         click.confirm(
-            "This deletes every resource in the deployment, including run history "
-            "and images. Continue?",
+            "This deletes every resource in the deployment, including run history and images. Continue?",
             abort=True,
         )
     try:

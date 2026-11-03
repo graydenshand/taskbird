@@ -52,9 +52,7 @@ class TaskRun:
     triggered_by: str | None = None  # the upstream run, for runs queued by run_after
 
     @classmethod
-    def new(
-        cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None
-    ) -> "TaskRun":
+    def new(cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None) -> "TaskRun":
         """A freshly queued run. uuid7 ids sort by creation time."""
         return cls(
             run_id=str(uuid.uuid7()),

@@ -22,13 +22,11 @@ it:
 
 ```python
 @pool.task(run_every=timedelta(hours=1))
-def ingest_listings():
-    ...  # update the listings dataset
+def ingest_listings(): ...  # update the listings dataset
 
 
 @pool.task(run_after=ingest_listings)
-def listings_report():
-    ...  # rebuild the report from the latest dataset
+def listings_report(): ...  # rebuild the report from the latest dataset
 ```
 
 Every successful run of the upstream task queues one run of the downstream task,
@@ -75,9 +73,15 @@ Lambda scheduler that EventBridge invokes every minute.
 Pools set their size and scaling:
 
 ```python
-pool = ezup.Pool("etl", cpu=1, memory=2, min_workers=0, max_workers=10,
-                 idle_timeout=timedelta(minutes=10),
-                 policies=["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"])
+pool = ezup.Pool(
+    "etl",
+    cpu=1,
+    memory=2,
+    min_workers=0,
+    max_workers=10,
+    idle_timeout=timedelta(minutes=10),
+    policies=["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"],
+)
 ```
 
 Workers run in the default VPC's public subnets (outbound only, no NAT gateway).

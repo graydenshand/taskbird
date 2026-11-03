@@ -190,9 +190,7 @@ class AWSBackend(Backend):
                 outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)
             except ClientError as e:
                 if "does not exist" in str(e):
-                    raise DeployError(
-                        f"{stack} isn't deployed. Run `ezup --backend aws deploy` first."
-                    ) from None
+                    raise DeployError(f"{stack} isn't deployed. Run `ezup --backend aws deploy` first.") from None
                 raise
         bucket = next(
             output["OutputValue"]
@@ -279,9 +277,7 @@ class AWSBackend(Backend):
             if now <= last_tick:
                 return None
         try:
-            self.s3.put_object(
-                Bucket=self.bucket, Key=LAST_TICK_KEY, Body=now.isoformat().encode(), **condition
-            )
+            self.s3.put_object(Bucket=self.bucket, Key=LAST_TICK_KEY, Body=now.isoformat().encode(), **condition)
         except ClientError as e:
             if e.response["Error"]["Code"] in ("PreconditionFailed", "ConditionalRequestConflict"):
                 return None
@@ -321,11 +317,14 @@ def serve_lambda(handler):
             path, body = "response", handler(event)
         except Exception as e:
             traceback.print_exc()
-            path, body = "error", {
-                "errorMessage": str(e),
-                "errorType": type(e).__name__,
-                "stackTrace": traceback.format_exc().splitlines(),
-            }
+            path, body = (
+                "error",
+                {
+                    "errorMessage": str(e),
+                    "errorType": type(e).__name__,
+                    "stackTrace": traceback.format_exc().splitlines(),
+                },
+            )
         request = Request(f"{base}/{request_id}/{path}", data=json.dumps(body).encode())
         urlopen(request).close()
 
@@ -356,10 +355,7 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
 def stack_name(project: str | None) -> str:
     """The CloudFormation stack (and ECR repository) name for a project."""
     if project is None:
-        raise DeployError(
-            "Deploying needs a project name: pass --app, or set a [project] name "
-            "in pyproject.toml."
-        )
+        raise DeployError("Deploying needs a project name: pass --app, or set a [project] name in pyproject.toml.")
     return "ezup-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
 
 
@@ -435,10 +431,7 @@ def find_network(ec2, config: dict) -> Network:
     if subnets is None:
         vpcs = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
         if not vpcs:
-            raise DeployError(
-                "This region has no default VPC. Set `subnets` under [tool.ezup.aws] "
-                "in pyproject.toml."
-            )
+            raise DeployError("This region has no default VPC. Set `subnets` under [tool.ezup.aws] in pyproject.toml.")
         vpc_id = vpcs[0]["VpcId"]
         response = ec2.describe_subnets(
             Filters=[
@@ -467,9 +460,7 @@ def _sub(template: str) -> dict:
 def _assume_role(service: str) -> dict:
     return {
         "Version": "2012-10-17",
-        "Statement": [
-            {"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}
-        ],
+        "Statement": [{"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}],
     }
 
 
@@ -554,10 +545,7 @@ def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
         {
             "Effect": "Allow",
             "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
-            "Resource": [
-                {"Fn::GetAtt": [f"{logical_id(target.pool_name)}Queue", "Arn"]}
-                for target in targets
-            ],
+            "Resource": [{"Fn::GetAtt": [f"{logical_id(target.pool_name)}Queue", "Arn"]} for target in targets],
         },
         {
             "Effect": "Allow",
@@ -579,9 +567,7 @@ def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
     ]
 
 
-def _pool_resources(
-    stack: str, pool: Pool, image: Image, network: Network, env: dict, targets: list[Pool]
-) -> dict:
+def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env: dict, targets: list[Pool]) -> dict:
     """A pool's queue, workers and scaling. `targets` are the pools its tasks trigger."""
     id_ = logical_id(pool.pool_name)
     queue = queue_name(stack, pool.pool_name)
@@ -629,8 +615,7 @@ def _pool_resources(
                                 "Effect": "Allow",
                                 "Action": "ecs:UpdateTaskProtection",
                                 "Resource": _sub(
-                                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}"
-                                    ":task/${Cluster}/*"
+                                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*"
                                 ),
                             },
                             *_trigger_statements(stack, targets),
@@ -688,9 +673,7 @@ def _pool_resources(
                     }
                 },
                 # Fail the deploy fast if workers can't start, instead of retrying for hours
-                "DeploymentConfiguration": {
-                    "DeploymentCircuitBreaker": {"Enable": True, "Rollback": True}
-                },
+                "DeploymentConfiguration": {"DeploymentCircuitBreaker": {"Enable": True, "Rollback": True}},
                 "EnableECSManagedTags": True,
                 "PropagateTags": "SERVICE",
                 "Tags": [{"Key": "ezup:pool", "Value": pool.pool_name}],
@@ -739,9 +722,7 @@ def _pool_resources(
                     "AdjustmentType": "ExactCapacity",
                     "Cooldown": 60,
                     "MetricAggregationType": "Maximum",
-                    "StepAdjustments": [
-                        {"MetricIntervalUpperBound": 0, "ScalingAdjustment": pool.min_workers}
-                    ],
+                    "StepAdjustments": [{"MetricIntervalUpperBound": 0, "ScalingAdjustment": pool.min_workers}],
                 },
             },
         },
@@ -822,10 +803,7 @@ def build_template(
             "Properties": {
                 "AssumeRolePolicyDocument": _assume_role("ecs-tasks.amazonaws.com"),
                 "ManagedPolicyArns": [
-                    _sub(
-                        "arn:${AWS::Partition}:iam::aws:policy/service-role/"
-                        "AmazonECSTaskExecutionRolePolicy"
-                    )
+                    _sub("arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy")
                 ],
             },
         },
@@ -845,10 +823,7 @@ def build_template(
             "Properties": {
                 "AssumeRolePolicyDocument": _assume_role("lambda.amazonaws.com"),
                 "ManagedPolicyArns": [
-                    _sub(
-                        "arn:${AWS::Partition}:iam::aws:policy/service-role/"
-                        "AWSLambdaBasicExecutionRole"
-                    )
+                    _sub("arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
                 ],
                 "Policies": [
                     _policy(
@@ -858,17 +833,13 @@ def build_template(
                             {
                                 "Effect": "Allow",
                                 "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
-                                "Resource": [
-                                    {"Fn::GetAtt": [f"{id_}Queue", "Arn"]} for id_ in ids
-                                ],
+                                "Resource": [{"Fn::GetAtt": [f"{id_}Queue", "Arn"]} for id_ in ids],
                             },
                             {
                                 "Effect": "Allow",
                                 "Action": "cloudwatch:PutMetricData",
                                 "Resource": "*",
-                                "Condition": {
-                                    "StringEquals": {"cloudwatch:namespace": METRIC_NAMESPACE}
-                                },
+                                "Condition": {"StringEquals": {"cloudwatch:namespace": METRIC_NAMESPACE}},
                             },
                             {
                                 "Effect": "Allow",
@@ -906,9 +877,7 @@ def build_template(
             "Properties": {
                 "ScheduleExpression": "rate(1 minute)",
                 "State": "ENABLED",
-                "Targets": [
-                    {"Id": "scheduler", "Arn": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}
-                ],
+                "Targets": [{"Id": "scheduler", "Arn": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}],
             },
         },
         "SchedulerPermission": {
@@ -922,9 +891,7 @@ def build_template(
         },
     }
     for pool in pools:
-        triggered = {
-            target.pool_name for task in pool.tasks for target, _ in downstream(pools, task)
-        }
+        triggered = {target.pool_name for task in pool.tasks for target, _ in downstream(pools, task)}
         targets = [target for target in pools if target.pool_name in triggered]
         resources |= _pool_resources(stack, pool, image, network, env, targets)
     return {
@@ -982,14 +949,10 @@ def _delete_stack(session, stack: str):
     resources = cfn.describe_stack_resources(StackName=stack)["StackResources"]
     # A stack whose creation failed may never have made the bucket
     buckets = [
-        r["PhysicalResourceId"]
-        for r in resources
-        if r["LogicalResourceId"] == "Bucket" and r.get("PhysicalResourceId")
+        r["PhysicalResourceId"] for r in resources if r["LogicalResourceId"] == "Bucket" and r.get("PhysicalResourceId")
     ]
     cfn.delete_stack(StackName=stack)
-    cfn.get_waiter("stack_delete_complete").wait(
-        StackName=stack, WaiterConfig={"Delay": 5, "MaxAttempts": 360}
-    )
+    cfn.get_waiter("stack_delete_complete").wait(StackName=stack, WaiterConfig={"Delay": 5, "MaxAttempts": 360})
     # Emptied after the stack is gone, so nothing writes to it in between
     s3 = session.client("s3")
     for bucket in buckets:

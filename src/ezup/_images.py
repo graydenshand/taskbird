@@ -124,9 +124,7 @@ def build(root: Path, tag: str, platform: str, push: bool) -> str:
         tmp = Path(tmp)
         if dockerfile is None:
             dockerfile_path = tmp / "Dockerfile"
-            dockerfile_path.write_text(
-                DOCKERFILE.format(uv_image=UV_IMAGE, python_version=python_version(root))
-            )
+            dockerfile_path.write_text(DOCKERFILE.format(uv_image=UV_IMAGE, python_version=python_version(root)))
             # BuildKit prefers <Dockerfile>.dockerignore over the context's .dockerignore,
             # so the project's own ignore rules are appended to ours
             ignore = DOCKERIGNORE
