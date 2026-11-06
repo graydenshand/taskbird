@@ -52,11 +52,11 @@ def test_tasks_lists_every_task_and_its_trigger(project):
 
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
-        "POOL     TASK     TRIGGER",
-        "etl      ingest   every 1h",
-        "reports  report   after ingest",
-        "reports  kickoff  once at 2026-12-01T09:00:00",
-        "reports  manual   -",
+        "TASK             TRIGGER",
+        "etl.ingest       every 1h",
+        "reports.report   after etl.ingest",
+        "reports.kickoff  once at 2026-12-01T09:00:00",
+        "reports.manual   -",
     ]
 
 
@@ -65,3 +65,32 @@ def test_tasks_with_no_tasks(project):
 
     assert result.exit_code == 0, result.output
     assert result.output == "App 'demo_app' defines no tasks.\n"
+
+
+@pytest.mark.parametrize(
+    ("ref", "queued"),
+    [("reports.report", "reports.report"), ("ingest", "etl.ingest")],
+)
+def test_enqueue_by_qualified_or_unique_name(project, ref, queued):
+    project(APP)
+
+    result = CliRunner().invoke(cli, ["enqueue", ref])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith(f"Queued {queued} as ")
+
+
+@pytest.mark.parametrize(
+    ("ref", "error"),
+    [
+        ("etl.missing", "No task 'etl.missing'."),
+        ("report", "Task 'report' is in several pools; use one of etl.report, reports.report."),
+    ],
+)
+def test_enqueue_unknown_or_ambiguous(project, ref, error):
+    project(APP + "\n\n@etl.task()\ndef report(): ...\n")
+
+    result = CliRunner().invoke(cli, ["enqueue", ref])
+
+    assert result.exit_code == 2
+    assert error in result.output

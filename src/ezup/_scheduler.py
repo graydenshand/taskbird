@@ -22,8 +22,8 @@ def describe_schedule(task: Task) -> list[str]:
         parts.append(f"every {_duration(task.run_every)}")
     if task.run_once is not None:
         parts.append(f"once at {task.run_once.isoformat()}")
-    if task.run_after is not None:
-        parts.append(f"after {getattr(task.run_after, '__name__', task.run_after)}")
+    if task.upstream is not None:
+        parts.append(f"after {task.upstream.qualified_name}")
     return parts
 
 
@@ -63,19 +63,25 @@ def downstream(pools: list[Pool], upstream: Task) -> list[tuple[Pool, Task]]:
     return [(pool, task) for pool in pools for task in pool.tasks if task.run_after is upstream.func]
 
 
-def find_task_pool(pools: list[Pool], task_name: str, pool_name: str | None = None) -> Pool:
-    """The pool that has a task named `task_name`.
+def find_task(pools: list[Pool], ref: str) -> tuple[Pool, Task]:
+    """The task `ref` names, and its pool: "<pool>.<task>", or just "<task>" if only one pool has it.
 
-    Raises LookupError if there's no such task, or several pools have one and
-    `pool_name` doesn't say which.
+    Neither pool nor task names can contain ".", so the split is unambiguous.
+    Raises LookupError if there's no such task, or a bare name is in several pools.
     """
-    candidates = [pool for pool in pools if pool_name is None or pool.pool_name == pool_name]
-    matches = [pool for pool in candidates if any(task.name == task_name for task in pool.tasks)]
+    pool_name, _, task_name = ref.rpartition(".")
+    matches = [
+        (pool, task)
+        for pool in pools
+        if not pool_name or pool.pool_name == pool_name
+        for task in pool.tasks
+        if task.name == task_name
+    ]
     if not matches:
-        raise LookupError(f"No task named {task_name!r}.")
+        raise LookupError(f"No task {ref!r}.")
     if len(matches) > 1:
-        names = ", ".join(pool.pool_name for pool in matches)
-        raise LookupError(f"Task {task_name!r} is in several pools ({names}); pass a pool.")
+        names = ", ".join(task.qualified_name for _, task in matches)
+        raise LookupError(f"Task {ref!r} is in several pools; use one of {names}.")
     return matches[0]
 
 

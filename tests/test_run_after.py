@@ -123,4 +123,4 @@ def test_one_failed_enqueue_doesnt_stop_the_rest(pools, backend, all_runs, monke
 
     statuses = {run.task: run.status for run in all_runs()}
     assert statuses == {"ingest": Status.SUCCEEDED, "report_b": Status.QUEUED}
-    assert "Couldn't queue broken/report_a" in capsys.readouterr().err
+    assert "Couldn't queue broken.report_a" in capsys.readouterr().err

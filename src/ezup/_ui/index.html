@@ -114,7 +114,7 @@
 const POLL_MS = 5000;
 const TERMINAL = new Set(["succeeded", "failed"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
-// pool / task: the sidebar filter, a pool name or a "pool/task" key (at most one is set)
+// pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
 // env: the backend shown; deployment: its /api/deployment answer (cloud backends only)
 const state = {
   project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
@@ -143,7 +143,7 @@ function fill(node, ...children) {
   return node;
 }
 
-const taskKey = (pool, task) => `${pool}/${task}`;
+const taskKey = (pool, task) => `${pool}.${task}`;
 
 function fmtDuration(ms) {
   if (ms === null || ms < 0) return "—";
@@ -173,7 +173,7 @@ async function api(path, options) {
 }
 
 // Pool names can't contain "/", so a task key splits back unambiguously
-const splitTaskKey = (key) => { const i = key.indexOf("/"); return [key.slice(0, i), key.slice(i + 1)]; };
+const splitTaskKey = (key) => { const i = key.indexOf("."); return [key.slice(0, i), key.slice(i + 1)]; };
 
 /** The app's pools and tasks, plus any that runs show existed but the app no longer defines. */
 function sidebarPools() {
@@ -457,7 +457,7 @@ async function runNow(pool, task, button) {
     await api("/api/enqueue", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pool, task, backend: state.env }),
+      body: JSON.stringify({ task: taskKey(pool, task), backend: state.env }),
     });
     await refresh();
   } catch (e) {

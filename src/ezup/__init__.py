@@ -26,14 +26,21 @@ __all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun"]
 class Task:
     """A task definition."""
 
-    def __init__(self, func, run_every=None, run_after=None, run_once=None):
+    def __init__(self, func, pool_name, run_every=None, run_after=None, run_once=None, upstream=None):
         # run_after is the upstream task's function: each time a run of it
-        # succeeds, a run of this task is queued
+        # succeeds, a run of this task is queued. upstream is its Task.
         self.func = func
         self.name = func.__name__
+        self.pool_name = pool_name
         self.run_every = run_every
         self.run_after = run_after
         self.run_once = run_once
+        self.upstream = upstream
+
+    @property
+    def qualified_name(self) -> str:
+        """How tasks are referred to across the app, e.g. "default.hello"."""
+        return f"{self.pool_name}.{self.name}"
 
 
 POOLS = []
@@ -95,9 +102,21 @@ class Pool:
             if any(task.name == func.__name__ for task in self.tasks):
                 raise ValueError(f"Task {func.__name__!r} is already defined in pool {self.pool_name!r}.")
             # Upstream tasks must already be defined, which also rules out cycles
-            if run_after is not None and not any(task.func is run_after for pool in POOLS for task in pool.tasks):
-                raise ValueError(f"run_after for {func.__name__!r} must be a task function, got {run_after!r}.")
-            self.tasks.append(Task(func, run_every=run_every, run_after=run_after, run_once=run_once))
+            upstream = None
+            if run_after is not None:
+                upstream = next((task for pool in POOLS for task in pool.tasks if task.func is run_after), None)
+                if upstream is None:
+                    raise ValueError(f"run_after for {func.__name__!r} must be a task function, got {run_after!r}.")
+            self.tasks.append(
+                Task(
+                    func,
+                    self.pool_name,
+                    run_every=run_every,
+                    run_after=run_after,
+                    run_once=run_once,
+                    upstream=upstream,
+                )
+            )
             return func
 
         return decorator

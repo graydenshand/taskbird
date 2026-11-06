@@ -47,7 +47,7 @@ task on a cheap pool can enqueue the heavy work onto a bigger pool.
 ## Monitoring
 
 ```sh
-ezup tasks               # list every task, its pool, and what triggers it
+ezup tasks               # list every task, as <pool>.<task>, and what triggers it
 ezup ui                  # browse run history for the local backend
 ezup --backend aws ui    # ... or a deployment, using your own AWS credentials
 ```
@@ -58,9 +58,9 @@ queue a task outside its schedule. Nothing extra is deployed for it.
 ## Deploying to AWS
 
 ```sh
-ezup --backend aws deploy         # build + push the image, create/update the stack
-ezup --backend aws destroy        # delete everything, including run history
-ezup --backend aws enqueue hello  # queue a run of `hello`, outside its schedule
+ezup --backend aws deploy                 # build + push the image, create/update the stack
+ezup --backend aws destroy                # delete everything, including run history
+ezup --backend aws enqueue default.hello  # queue a run of `default.hello`, outside its schedule
 ```
 
 Uses your normal AWS credentials and region (`AWS_PROFILE`, `AWS_REGION`, ...)

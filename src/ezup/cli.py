@@ -10,7 +10,7 @@ from ezup._backend import BACKENDS, make_backend
 from ezup._backend.abc import Backend, BackendError
 from ezup._config import configured_app, find_project_root, load_app, resolve_name
 from ezup._images import ImageError
-from ezup._scheduler import Scheduler, describe_schedule, find_task_pool
+from ezup._scheduler import Scheduler, describe_schedule, find_task
 from ezup._scheduler import enqueue as enqueue_run
 from ezup._worker import Worker
 
@@ -91,39 +91,38 @@ def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
 @cli.command()
 @click.pass_obj
 def tasks(project: Project):
-    """List every task, its pool, and what triggers it."""
+    """List every task, as <pool>.<task>, and what triggers it."""
     rows = [
-        (pool.pool_name, task.name, ", ".join(describe_schedule(task)) or "-")
+        (task.qualified_name, ", ".join(describe_schedule(task)) or "-")
         for pool in project.pools
         for task in pool.tasks
     ]
     if not rows:
         click.echo(f"App {project.app!r} defines no tasks.")
         return
-    rows.insert(0, ("POOL", "TASK", "TRIGGER"))
-    pool_width = max(len(row[0]) for row in rows)
-    task_width = max(len(row[1]) for row in rows)
-    for pool_name, task_name, trigger in rows:
-        click.echo(f"{pool_name:<{pool_width}}  {task_name:<{task_width}}  {trigger}")
+    rows.insert(0, ("TASK", "TRIGGER"))
+    width = max(len(row[0]) for row in rows)
+    for name, trigger in rows:
+        click.echo(f"{name:<{width}}  {trigger}")
 
 
 @cli.command()
-@click.argument("task_name")
-@click.option("--pool", "pool_name", help="The task's pool, if its name isn't unique.")
+@click.argument("task_ref", metavar="POOL.TASK")
 @click.pass_obj
-def enqueue(project: Project, task_name: str, pool_name: str | None):
-    """Add a run of a task to its pool's queue, outside its schedule."""
-    if pool_name:
-        project.pool(pool_name)  # a clear error for a pool that doesn't exist
+def enqueue(project: Project, task_ref: str):
+    """Add a run of a task to its pool's queue, outside its schedule.
+
+    Name the task as <pool>.<task>, or just <task> if only one pool has it.
+    """
     try:
-        pool = find_task_pool(project.pools, task_name, pool_name)
+        pool, task = find_task(project.pools, task_ref)
     except LookupError as e:
         raise click.UsageError(str(e)) from e
     try:
-        run = enqueue_run(project.backend, pool, task_name)
+        run = enqueue_run(project.backend, pool, task.name)
     except BackendError as e:
         raise click.ClickException(str(e)) from e
-    click.echo(f"Queued {pool.pool_name}/{task_name} as {run.run_id}")
+    click.echo(f"Queued {task.qualified_name} as {run.run_id}")
 
 
 @cli.command()

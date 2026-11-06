@@ -55,12 +55,12 @@ class Worker:
             except Exception:  # noqa: BLE001
                 # The upstream run still succeeded; one failed enqueue shouldn't stop the rest
                 print(
-                    f"Couldn't queue {pool.pool_name}/{task.name} after {run.run_id}:",
+                    f"Couldn't queue {task.qualified_name} after {run.run_id}:",
                     file=sys.stderr,
                 )
                 traceback.print_exc()
             else:
-                print(f"Queued {pool.pool_name}/{task.name} as {queued.run_id} after {run.run_id}")
+                print(f"Queued {task.qualified_name} as {queued.run_id} after {run.run_id}")
 
     def loop(self):
         """Poll the queue and execute runs in a loop."""

@@ -29,7 +29,7 @@ from ezup import Pool, TaskRun
 from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend
 from ezup._backend.abc import Backend, BackendError
 from ezup._runs import TERMINAL, utcnow
-from ezup._scheduler import describe_schedule, enqueue, find_task_pool
+from ezup._scheduler import describe_schedule, enqueue, find_task
 from ezup._source import source_fingerprint
 
 if TYPE_CHECKING:
@@ -230,12 +230,12 @@ def make_handler(app: App, allowed_hosts: set[str]):
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                pool = find_task_pool(app.project.pools, body["task"], body.get("pool"))
+                pool, task = find_task(app.project.pools, body["task"])
                 backend = body.get("backend", app.project.backend_name)
                 env = app.envs.runs(backend)
-                run = enqueue(env.backend, pool, body["task"])
+                run = enqueue(env.backend, pool, task.name)
             except ValueError, KeyError, TypeError:
-                self._json(HTTPStatus.BAD_REQUEST, {"error": "Expected {pool, task}."})
+                self._json(HTTPStatus.BAD_REQUEST, {"error": 'Expected {task}, e.g. {"task": "default.hello"}.'})
             except LookupError as e:
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
             except BackendError as e:
