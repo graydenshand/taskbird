@@ -10,7 +10,7 @@ from ezup._backend import BACKENDS, make_backend
 from ezup._backend.abc import Backend, BackendError
 from ezup._config import configured_app, find_project_root, load_app, resolve_name
 from ezup._images import ImageError
-from ezup._scheduler import Scheduler, find_task_pool
+from ezup._scheduler import Scheduler, describe_schedule, find_task_pool
 from ezup._scheduler import enqueue as enqueue_run
 from ezup._worker import Worker
 
@@ -86,6 +86,25 @@ def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
     for loop in background:
         threading.Thread(target=loop, daemon=True).start()
     main()
+
+
+@cli.command()
+@click.pass_obj
+def tasks(project: Project):
+    """List every task, its pool, and what triggers it."""
+    rows = [
+        (pool.pool_name, task.name, ", ".join(describe_schedule(task)) or "-")
+        for pool in project.pools
+        for task in pool.tasks
+    ]
+    if not rows:
+        click.echo(f"App {project.app!r} defines no tasks.")
+        return
+    rows.insert(0, ("POOL", "TASK", "TRIGGER"))
+    pool_width = max(len(row[0]) for row in rows)
+    task_width = max(len(row[1]) for row in rows)
+    for pool_name, task_name, trigger in rows:
+        click.echo(f"{pool_name:<{pool_width}}  {task_name:<{task_width}}  {trigger}")
 
 
 @cli.command()

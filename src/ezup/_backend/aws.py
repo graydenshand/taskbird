@@ -40,8 +40,8 @@ from ezup import Pool, TaskRun
 from ezup._config import ezup_config
 from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from ezup._runs import run_id_floor, utcnow
-from ezup._source import source_fingerprint
 from ezup._scheduler import Scheduler, downstream
+from ezup._source import source_fingerprint
 
 from .abc import Backend, BackendError, Deployment, Message, Queue, RunStore
 
@@ -177,12 +177,12 @@ class AWSBackend(Backend):
         self._queues: dict[str, SQSQueue] = {}
 
     @classmethod
-    def from_env(cls) -> "AWSBackend":
+    def from_env(cls) -> AWSBackend:
         """The backend a deployed container is configured for."""
         return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
 
     @classmethod
-    def from_stack(cls, project: str | None) -> "AWSBackend":
+    def from_stack(cls, project: str | None) -> AWSBackend:
         """The backend for a project's deployment, looked up from outside it."""
         stack = stack_name(project)
         with _aws_errors():
@@ -315,7 +315,7 @@ def serve_lambda(handler):
             event = json.load(response)
         try:
             path, body = "response", handler(event)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             path, body = (
                 "error",

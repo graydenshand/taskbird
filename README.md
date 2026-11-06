@@ -2,17 +2,14 @@
 
 The easy orchestrator for Python.
 
-altnames:
-
-- py-task
-- rythym
-
 Demo project ideas:
 
 - News aggregator (weekly summary of news)
 - Real estate report (monthly summary of new listings)
 - Daily inspiration
-- Reminders
+- Ingest a data source that updates regularly (eg. weather, economic, sports)
+- Run / train a model - predict sports winners
+- Image / video processing
 
 ## When to use `run_after`
 
@@ -50,6 +47,7 @@ task on a cheap pool can enqueue the heavy work onto a bigger pool.
 ## Monitoring
 
 ```sh
+ezup tasks               # list every task, its pool, and what triggers it
 ezup ui                  # browse run history for the local backend
 ezup --backend aws ui    # ... or a deployment, using your own AWS credentials
 ```

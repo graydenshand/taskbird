@@ -93,7 +93,7 @@ def check_docker():
             "Docker is required to build images. Install Docker Desktop, OrbStack, "
             "Colima or another engine that provides the `docker` command."
         )
-    result = subprocess.run(["docker", "info"], capture_output=True)
+    result = subprocess.run(["docker", "info"], capture_output=True, check=False)
     if result.returncode != 0:
         raise ImageError("Docker is installed but not running. Start it and try again.")
 
@@ -104,6 +104,7 @@ def docker_login(registry: str, username: str, password: str):
         ["docker", "login", "--username", username, "--password-stdin", registry],
         input=password.encode(),
         capture_output=True,
+        check=False,
     )
     if result.returncode != 0:
         raise ImageError(f"Docker login to {registry} failed: {result.stderr.decode().strip()}")
@@ -147,7 +148,7 @@ def build(root: Path, tag: str, platform: str, push: bool) -> str:
         # Attestations turn the image into a multi-platform index, which some
         # runtimes (e.g. AWS Lambda) reject
         env = os.environ | {"BUILDX_NO_DEFAULT_ATTESTATIONS": "1"}
-        if subprocess.run(command, env=env).returncode != 0:
+        if subprocess.run(command, env=env, check=False).returncode != 0:
             raise ImageError("Image build failed.")
         digest = json.loads(metadata.read_text())["containerimage.digest"]
         if push:
@@ -165,6 +166,7 @@ def _pushed_digest(tag: str) -> str | None:
     result = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", tag],
         capture_output=True,
+        check=False,
     )
     if result.returncode != 0:
         return None

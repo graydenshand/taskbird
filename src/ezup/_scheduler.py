@@ -1,10 +1,30 @@
 import math
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ezup import Pool, Task, TaskRun
 from ezup._backend.abc import Backend
 from ezup._runs import utcnow
+
+
+def _duration(td: timedelta) -> str:
+    seconds = int(td.total_seconds())
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0 and seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def describe_schedule(task: Task) -> list[str]:
+    """What triggers a task, e.g. ["every 5m", "after ingest"]; empty if it only runs when queued."""
+    parts = []
+    if task.run_every is not None:
+        parts.append(f"every {_duration(task.run_every)}")
+    if task.run_once is not None:
+        parts.append(f"once at {task.run_once.isoformat()}")
+    if task.run_after is not None:
+        parts.append(f"after {getattr(task.run_after, '__name__', task.run_after)}")
+    return parts
 
 
 def due_at(task: Task, since: datetime, now: datetime) -> datetime | None:

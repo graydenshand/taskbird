@@ -1,0 +1,67 @@
+import sys
+
+import pytest
+from click.testing import CliRunner
+
+from ezup.cli import cli
+
+APP = """
+from datetime import datetime, timedelta
+
+import ezup
+
+etl = ezup.Pool("etl")
+reports = ezup.Pool("reports")
+
+
+@etl.task(run_every=timedelta(hours=1))
+def ingest(): ...
+
+
+@reports.task(run_after=ingest)
+def report(): ...
+
+
+@reports.task(run_once=datetime(2026, 12, 1, 9))
+def kickoff(): ...
+
+
+@reports.task()
+def manual(): ...
+"""
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """Write an app module to a fresh project directory and run the CLI from it."""
+    # load_app puts the project root on sys.path and imports the module; undo both
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "modules", dict(sys.modules))
+    monkeypatch.chdir(tmp_path)
+
+    def project(source: str):
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.ezup]\napp = "demo_app"\n')
+        (tmp_path / "demo_app.py").write_text(source)
+        return CliRunner().invoke(cli, ["tasks"])
+
+    return project
+
+
+def test_tasks_lists_every_task_and_its_trigger(project):
+    result = project(APP)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "POOL     TASK     TRIGGER",
+        "etl      ingest   every 1h",
+        "reports  report   after ingest",
+        "reports  kickoff  once at 2026-12-01T09:00:00",
+        "reports  manual   -",
+    ]
+
+
+def test_tasks_with_no_tasks(project):
+    result = project("")
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "App 'demo_app' defines no tasks.\n"

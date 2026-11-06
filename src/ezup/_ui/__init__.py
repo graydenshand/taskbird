@@ -25,12 +25,12 @@ from importlib.resources import files
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from ezup import Pool, Task, TaskRun
+from ezup import Pool, TaskRun
 from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend
 from ezup._backend.abc import Backend, BackendError
 from ezup._runs import TERMINAL, utcnow
+from ezup._scheduler import describe_schedule, enqueue, find_task_pool
 from ezup._source import source_fingerprint
-from ezup._scheduler import enqueue, find_task_pool
 
 if TYPE_CHECKING:
     from ezup.cli import Project
@@ -81,25 +81,6 @@ class RunCache:
         return text
 
 
-def _duration(td: timedelta) -> str:
-    seconds = int(td.total_seconds())
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds % size == 0 and seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
-
-
-def _schedule(task: Task) -> list[str]:
-    parts = []
-    if task.run_every is not None:
-        parts.append(f"every {_duration(task.run_every)}")
-    if task.run_once is not None:
-        parts.append(f"once at {task.run_once.isoformat()}")
-    if task.run_after is not None:
-        parts.append(f"after {getattr(task.run_after, '__name__', task.run_after)}")
-    return parts
-
-
 def _pool_json(pool: Pool) -> dict:
     return {
         "name": pool.pool_name,
@@ -107,7 +88,7 @@ def _pool_json(pool: Pool) -> dict:
         "memory": pool.memory,
         "min_workers": pool.min_workers,
         "max_workers": pool.max_workers,
-        "tasks": [{"name": task.name, "schedule": _schedule(task)} for task in pool.tasks],
+        "tasks": [{"name": task.name, "schedule": describe_schedule(task)} for task in pool.tasks],
     }
 
 
@@ -122,7 +103,7 @@ class Environments:
     cached: the next request tries again, and works once a deploy finishes.
     """
 
-    def __init__(self, project: "Project"):
+    def __init__(self, project: Project):
         self.project = project
         self._caches: dict[str, RunCache] = {}
         self._lock = threading.Lock()
@@ -140,7 +121,7 @@ class Environments:
 class App:
     """What the request handler serves."""
 
-    def __init__(self, project: "Project"):
+    def __init__(self, project: Project):
         self.project = project
         self.envs = Environments(project)
         self.info = {
@@ -230,7 +211,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
             except BackendError as e:
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 # e.g. expired cloud credentials: report it rather than drop the connection
                 traceback.print_exc()
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e) or type(e).__name__})
@@ -259,7 +240,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
             except BackendError as e:
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 traceback.print_exc()
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e) or type(e).__name__})
             else:
@@ -268,7 +249,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
     return Handler
 
 
-def serve(project: "Project", port: int, open_browser: bool = True):
+def serve(project: Project, port: int, open_browser: bool = True):
     app = App(project)
     allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
     # Loopback only: the UI acts with the user's own credentials

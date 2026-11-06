@@ -115,7 +115,7 @@ def capture(save: Callable[[str], None], interval: float = FLUSH_INTERVAL):
                 return
             try:
                 save(log.text())
-            except Exception:
+            except Exception:  # noqa: BLE001
                 # Straight to the real stream: writing to sys.stderr would land in the log
                 sys.__stderr__.write(f"ezup: couldn't save run log\n{traceback.format_exc()}")
             else:

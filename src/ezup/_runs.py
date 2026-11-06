@@ -52,7 +52,7 @@ class TaskRun:
     triggered_by: str | None = None  # the upstream run, for runs queued by run_after
 
     @classmethod
-    def new(cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None) -> "TaskRun":
+    def new(cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None) -> TaskRun:
         """A freshly queued run. uuid7 ids sort by creation time."""
         return cls(
             run_id=str(uuid.uuid7()),
@@ -64,13 +64,13 @@ class TaskRun:
             triggered_by=triggered_by,
         )
 
-    def started(self) -> "TaskRun":
+    def started(self) -> TaskRun:
         return replace(self, status=Status.RUNNING, started_at=utcnow())
 
-    def succeeded(self) -> "TaskRun":
+    def succeeded(self) -> TaskRun:
         return replace(self, status=Status.SUCCEEDED, finished_at=utcnow())
 
-    def failed(self, error: str) -> "TaskRun":
+    def failed(self, error: str) -> TaskRun:
         return replace(self, status=Status.FAILED, finished_at=utcnow(), error=error)
 
     def to_json(self) -> str:
@@ -81,7 +81,7 @@ class TaskRun:
         return json.dumps(data)
 
     @classmethod
-    def from_json(cls, raw: str) -> "TaskRun":
+    def from_json(cls, raw: str) -> TaskRun:
         data = json.loads(raw)
         data["status"] = Status(data["status"])
         for key in ("scheduled_for", "queued_at", "started_at", "finished_at"):

@@ -34,7 +34,7 @@ class Worker:
                 try:
                     # Inside the try: a task renamed or removed since the run was queued fails the run
                     self.pool.get_task(run.task).func()
-                except Exception:
+                except Exception:  # noqa: BLE001
                     error = traceback.format_exc()
                     log.write(error)
                     run = run.failed(error)
@@ -52,7 +52,7 @@ class Worker:
         for pool, task in downstream(self.pools, self.pool.get_task(run.task)):
             try:
                 queued = enqueue(self.backend, pool, task.name, triggered_by=run.run_id)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 # The upstream run still succeeded; one failed enqueue shouldn't stop the rest
                 print(
                     f"Couldn't queue {pool.pool_name}/{task.name} after {run.run_id}:",
