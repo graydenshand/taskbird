@@ -26,7 +26,7 @@
   .spacer { flex: 1; }
   #status { font-size: 12px; color: var(--muted); }
   #status.error { color: var(--fail); }
-  select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  select, button, input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
   button:hover { background: var(--hover); }
   button:disabled { opacity: .5; cursor: default; }
   main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 53px); }
@@ -83,6 +83,22 @@
   .deploy .note.warn { color: var(--fail); }
   code { font-family: var(--mono); font-size: 12px; background: var(--hover); border-radius: 4px; padding: 1px 5px; }
   .empty { padding: 40px; text-align: center; color: var(--muted); }
+  #vars { border-top: 1px solid var(--border); padding-top: 14px; }
+  #vars h2 { padding: 0 8px; }
+  .var { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; }
+  .var:hover { background: var(--hover); }
+  .var > div { min-width: 0; }
+  .var .name { font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+  .var .value { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .var .value.secret { font-family: inherit; font-style: italic; }
+  .var .sched { font-size: 12px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  .var button { font-size: 12px; padding: 0 6px; }
+  .var-note { font-size: 12px; color: var(--muted); padding: 2px 8px 6px; }
+  form.var-form { display: grid; gap: 6px; padding: 8px; }
+  form.var-form input:not([type=checkbox]) { cursor: text; padding: 3px 8px; width: 100%; }
+  form.var-form input[name=name] { font-family: var(--mono); font-size: 13px; }
+  form.var-form .row { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+  form.var-form label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
 </style>
 </head>
 <body>
@@ -99,7 +115,7 @@
   </select>
 </header>
 <main>
-  <aside id="pools"></aside>
+  <aside><div id="pools"></div><div id="vars"></div></aside>
   <section>
     <div class="deploy" id="deploy" hidden></div>
     <div class="stats" id="stats"></div>
@@ -116,9 +132,10 @@ const TERMINAL = new Set(["succeeded", "failed"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
 // env: the backend shown; deployment: its /api/deployment answer (cloud backends only)
+// vars: the env's environment variables (secret values never leave the server), null until loaded
 const state = {
   project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
-  open: new Set(), logs: new Map(),
+  open: new Set(), logs: new Map(), vars: null, varsError: null,
 };
 const DEPLOY_POLL_MS = 30000;
 const DEPLOY_POLL_BUSY_MS = 5000;  // while a deploy is in progress
@@ -236,6 +253,85 @@ function renderPools() {
           ? (pool.deleted ? null : deletedTag("No longer defined by the app; known from its runs"))
           : el("button", { title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a run now", disabled: notDeployed(), onclick: (e) => { e.stopPropagation(); runNow(pool.name, task.name, e.target); } }, "Run"));
     }))));
+}
+
+function renderVars() {
+  const form = el("form", { class: "var-form", onsubmit: (e) => { e.preventDefault(); saveVar(e.target); } },
+    el("input", { name: "name", placeholder: "NAME", required: true, pattern: "[A-Za-z_][A-Za-z0-9_]{0,127}", autocomplete: "off", spellcheck: "false",
+      title: "Letters, digits or '_', not starting with a digit" }),
+    el("input", { name: "value", type: "password", placeholder: "Value", required: true, autocomplete: "new-password" }),
+    el("div", { class: "row" },
+      el("label", { title: "A secret's value is never shown again" },
+        el("input", { name: "secret", type: "checkbox", checked: true, onchange: (e) => { form.elements.value.type = e.target.checked ? "password" : "text"; } }),
+        "Secret"),
+      el("button", { type: "submit" }, "Save")));
+  const edit = (v) => {
+    form.elements.name.value = v.name;
+    form.elements.secret.checked = v.secret;
+    form.elements.value.type = v.secret ? "password" : "text";
+    form.elements.value.value = v.secret ? "" : v.value;
+    form.elements.value.focus();
+  };
+  let list;
+  if (state.varsError) list = el("div", { class: "var-note", style: "color: var(--fail)" }, state.varsError);
+  else if (state.vars === null) list = el("div", { class: "var-note" }, "Loading…");
+  else if (!state.vars.length) list = el("div", { class: "var-note" }, "None set. Tasks read them from ", el("code", {}, "os.environ"), ".");
+  else list = state.vars.map((v) => el("div", { class: "var" },
+    el("div", {},
+      el("div", { class: "name", title: v.name }, v.name),
+      v.secret
+        ? el("div", { class: "value secret" }, "secret")
+        : el("div", { class: "value", title: v.value }, v.value)),
+    el("span", { class: "sched", title: v.updated_at ? new Date(v.updated_at).toLocaleString() : "" },
+      v.updated_at ? fmtAgo(v.updated_at) : ""),
+    el("button", { title: "Set a new value", onclick: () => edit(v) }, "Edit"),
+    el("button", { title: "Delete", onclick: (e) => deleteVar(v.name, e.target) }, "×")));
+  fill($("vars"), el("h2", {}, "Environment"), list, form);
+}
+
+async function loadVars() {
+  const env = state.env;
+  try {
+    const { vars } = await api(withEnv("/api/vars"));
+    if (env !== state.env) return;
+    Object.assign(state, { vars, varsError: null });
+  } catch (e) {
+    if (env !== state.env) return;
+    state.varsError = `Couldn't load environment variables: ${e.message}`;
+  }
+  renderVars();
+}
+
+async function saveVar(form) {
+  const button = form.querySelector("button");
+  const name = form.elements.name.value;
+  button.disabled = true;
+  try {
+    await api("/api/vars", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, value: form.elements.value.value, secret: form.elements.secret.checked, backend: state.env }),
+    });
+    setStatus(`Set ${name} for ${state.env}`);
+    await loadVars();
+  } catch (e) {
+    setStatus(`Couldn't set ${name}: ${e.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deleteVar(name, button) {
+  if (!confirm(`Delete ${name} from ${state.env}? Tasks that read it will fail.`)) return;
+  button.disabled = true;
+  try {
+    await api(withEnv(`/api/vars/${encodeURIComponent(name)}`), { method: "DELETE" });
+    setStatus(`Deleted ${name} from ${state.env}`);
+    await loadVars();
+  } catch (e) {
+    setStatus(`Couldn't delete ${name}: ${e.message}`, true);
+    button.disabled = false;
+  }
 }
 
 function filteredRuns() {
@@ -443,10 +539,12 @@ async function switchEnv(env) {
   url.searchParams.set("env", env);
   history.replaceState(null, "", url);
   // Runs and logs belong to one environment; filters carry over
-  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map() });
+  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map(), vars: null, varsError: null });
   render();
   renderDeployment();
+  renderVars();
   setStatus("Loading…");
+  loadVars();
   await refreshDeployment();
   await refresh();
 }

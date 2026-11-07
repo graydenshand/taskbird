@@ -1,8 +1,8 @@
 import sys
 import traceback
 
-from ezup import Pool, Status, TaskRun
-from ezup._backend.abc import Backend
+from ezup import Pool, Status, TaskRun, _env
+from ezup._backend.abc import Backend, EnvStore
 from ezup._logs import capture
 from ezup._scheduler import downstream, enqueue
 
@@ -11,11 +11,13 @@ class Worker:
     """Pulls runs off one pool's queue and executes them, one at a time.
 
     `pools` is every pool in the project, so runs that succeed can queue their
-    `run_after` tasks wherever those live.
+    `run_after` tasks wherever those live. With an `env` store, its variables
+    are set in os.environ before each run.
     """
 
-    def __init__(self, backend: Backend, pool: Pool, pools: list[Pool] = ()):
+    def __init__(self, backend: Backend, pool: Pool, pools: list[Pool] = (), env: EnvStore | None = None):
         self.pool = pool
+        self.env = env
         self.pools = list(pools) or [pool]
         self.backend = backend
         self.queue = backend.queue(pool.pool_name)
@@ -32,7 +34,10 @@ class Worker:
             # The log is saved before the final status, so a finished run's log is complete
             with capture(lambda text: self.run_store.put_log(run.run_id, text)) as log:
                 try:
-                    # Inside the try: a task renamed or removed since the run was queued fails the run
+                    # Inside the try: a task renamed or removed since the run was queued, or
+                    # variables that can't be loaded, fail the run with the reason in its log
+                    if self.env is not None:
+                        _env.apply(self.env.values())
                     self.pool.get_task(run.task).func()
                 except Exception:  # noqa: BLE001
                     error = traceback.format_exc()

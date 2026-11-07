@@ -1,6 +1,8 @@
 """Python Orchestration.
 
 ```python
+import os
+
 import ezup
 
 pool = ezup.Pool('default')
@@ -10,8 +12,14 @@ def check_the_weather():
     if raining():
         print("Still raining")
     else:
-        # SDK provides hooks for common functionality like notifications, and secrets
+        # SDK provides hooks for common functionality like notifications
         ezup.notify.send_email("It's not raining anymore!", "admin@acme.co")
+
+
+@pool.task(run_every=timedelta(hours=1))
+def sync_crm():
+    # Set with `ezup env set CRM_API_KEY`
+    client = Client(api_key=os.environ["CRM_API_KEY"])
 ```
 """
 

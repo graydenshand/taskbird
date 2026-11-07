@@ -10,6 +10,8 @@ fetches records that are new or still queued / running.
 
 Every backend is available as an environment to switch between, whichever
 one `--backend` picked; API requests say which with `backend`.
+
+Environment variables can be listed, set and deleted, but the API never returns a secret's value.
 """
 
 import json
@@ -26,8 +28,8 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from ezup import Pool, TaskRun
-from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend
-from ezup._backend.abc import Backend, BackendError
+from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend, make_env_store
+from ezup._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
 from ezup._runs import TERMINAL, utcnow
 from ezup._scheduler import describe_schedule, enqueue, find_task
 from ezup._source import source_fingerprint
@@ -37,6 +39,7 @@ if TYPE_CHECKING:
 
 # Run ids are uuids; anything else is refused before it reaches a file path or S3 key
 LOG_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/log")
+VAR_PATH = re.compile(r"/api/vars/(?P<name>[^/]+)")
 DEFAULT_HOURS = 24
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
@@ -96,6 +99,15 @@ def _run_json(run: TaskRun) -> dict:
     return json.loads(run.to_json())
 
 
+def _var_json(var: Var) -> dict:
+    return {
+        "name": var.name,
+        "secret": var.secret,
+        "value": None if var.secret else var.value,
+        "updated_at": var.updated_at.isoformat() if var.updated_at else None,
+    }
+
+
 class Environments:
     """A backend and run cache per backend name, created on first use.
 
@@ -106,7 +118,17 @@ class Environments:
     def __init__(self, project: Project):
         self.project = project
         self._caches: dict[str, RunCache] = {}
+        self._env_stores: dict[str, EnvStore] = {}
         self._lock = threading.Lock()
+
+    def env_store(self, name: str) -> EnvStore:
+        """A backend's environment variables, which (unlike its runs) exist before anything is deployed."""
+        if name not in BACKENDS:
+            raise LookupError(f"No backend named {name!r}.")
+        with self._lock:
+            if name not in self._env_stores:
+                self._env_stores[name] = make_env_store(name, self.project.root, self.project.name)
+            return self._env_stores[name]
 
     def runs(self, name: str) -> RunCache:
         if name not in BACKENDS:
@@ -198,6 +220,9 @@ def make_handler(app: App, allowed_hosts: set[str]):
                         self._send(HTTPStatus.OK, text.encode(), "text/plain; charset=utf-8")
                 elif url.path == "/api/deployment":
                     self._json(HTTPStatus.OK, app.deployment(backend))
+                elif url.path == "/api/vars":
+                    found = app.envs.env_store(backend).list()
+                    self._json(HTTPStatus.OK, {"vars": [_var_json(var) for var in found]})
                 elif url.path == "/api/runs":
                     hours = float(query.get("hours", [DEFAULT_HOURS])[0])
                     limit = min(int(query.get("limit", [DEFAULT_LIMIT])[0]), MAX_LIMIT)
@@ -216,6 +241,20 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 traceback.print_exc()
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e) or type(e).__name__})
 
+        def _errors(self, action, bad_request: str):
+            """Run `action`, answering with the error it raises, if any."""
+            try:
+                action()
+            except ValueError, KeyError, TypeError:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": bad_request})
+            except LookupError as e:
+                self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
+            except BackendError as e:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e) or type(e).__name__})
+
         def do_POST(self):
             if not self._trusted():
                 return
@@ -224,27 +263,57 @@ def make_handler(app: App, allowed_hosts: set[str]):
             if self.headers.get("Content-Type") != "application/json":
                 self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send JSON."})
                 return
-            if urlsplit(self.path).path != "/api/enqueue":
+            path = urlsplit(self.path).path
+
+            def body() -> dict:
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise TypeError
+                return data
+
+            def enqueue_task():
+                request = body()
+                pool, task = find_task(app.project.pools, request["task"])
+                env = app.envs.runs(request.get("backend", app.project.backend_name))
+                self._json(HTTPStatus.CREATED, _run_json(enqueue(env.backend, pool, task.name)))
+
+            def set_var():
+                request = body()
+                name, value, secret = check_var_name(request["name"]), request["value"], request.get("secret", True)
+                if not isinstance(value, str) or not value or not isinstance(secret, bool):
+                    raise ValueError
+                app.envs.env_store(request.get("backend", app.project.backend_name)).put(name, value, secret)
+                self._json(HTTPStatus.CREATED, {"name": name})
+
+            if path == "/api/enqueue":
+                self._errors(enqueue_task, 'Expected {task}, e.g. {"task": "default.hello"}.')
+            elif path == "/api/vars":
+                self._errors(
+                    set_var,
+                    "Expected {name, value, secret}: a name of letters, digits or '_', a value, and whether it's secret.",
+                )
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+        def do_DELETE(self):
+            # Browsers preflight cross-site DELETEs too, and this server never approves them
+            if not self._trusted():
+                return
+            url = urlsplit(self.path)
+            backend = parse_qs(url.query).get("backend", [app.project.backend_name])[0]
+            match = VAR_PATH.fullmatch(url.path)
+            if not match:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
                 return
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length))
-                pool, task = find_task(app.project.pools, body["task"])
-                backend = body.get("backend", app.project.backend_name)
-                env = app.envs.runs(backend)
-                run = enqueue(env.backend, pool, task.name)
-            except ValueError, KeyError, TypeError:
-                self._json(HTTPStatus.BAD_REQUEST, {"error": 'Expected {task}, e.g. {"task": "default.hello"}.'})
-            except LookupError as e:
-                self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
-            except BackendError as e:
-                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
-            except Exception as e:  # noqa: BLE001
-                traceback.print_exc()
-                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e) or type(e).__name__})
-            else:
-                self._json(HTTPStatus.CREATED, _run_json(run))
+
+            def delete_var():
+                name = check_var_name(match["name"])
+                if not app.envs.env_store(backend).delete(name):
+                    raise LookupError(f"No variable named {name!r}.")
+                self._json(HTTPStatus.OK, {"name": name})
+
+            self._errors(delete_var, "Bad variable name.")
 
     return Handler
 

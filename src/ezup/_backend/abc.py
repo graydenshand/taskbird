@@ -6,8 +6,12 @@ How is a task executed?
 
 Scheduler and Worker are the same everywhere; a backend only supplies I/O:
 a queue per pool and a run store.
+
+Environment variables are separate from the Backend: they can be set before
+anything is deployed, so tasks have them on their first run.
 """
 
+import re
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -84,6 +88,56 @@ class RunStore(ABC):
         Only ids, because listing is cheap and fetching every record isn't:
         callers fetch the ones they need, and can cache finished runs.
         """
+
+
+VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+"""Names that work as environment variables, and as cloud resource names (e.g. SSM parameter paths)."""
+
+RESERVED_PREFIXES = ("EZUP_", "AWS_")
+"""ezup configures workers with these, and the AWS SDK reads its credentials from them."""
+
+
+def check_var_name(name: str) -> str:
+    """`name`, if it's a valid environment variable name; ValueError otherwise."""
+    if not isinstance(name, str) or not VAR_NAME.fullmatch(name):
+        raise ValueError(f"Variable name {name!r} must be 1-128 letters, digits or '_', and not start with a digit.")
+    if name.upper().startswith(RESERVED_PREFIXES):
+        raise ValueError(f"Variable names starting with {' or '.join(RESERVED_PREFIXES)} are reserved.")
+    return name
+
+
+@dataclass(frozen=True)
+class Var:
+    """What can be listed about an environment variable: a secret's value never is."""
+
+    name: str
+    secret: bool
+    value: str | None = None
+    updated_at: datetime | None = None
+
+
+class EnvStore(ABC):
+    """A project's environment variables, by name, each marked secret or not.
+
+    Workers set them in `os.environ` before each run. The CLI and UI write,
+    list and delete them, and never see a secret's value.
+    """
+
+    @abstractmethod
+    def values(self) -> dict[str, str]:
+        """Every variable's value, secrets included: what a worker runs tasks with."""
+
+    @abstractmethod
+    def put(self, name: str, value: str, secret: bool) -> None:
+        """Create or overwrite a variable."""
+
+    @abstractmethod
+    def delete(self, name: str) -> bool:
+        """Delete a variable. False if there was nothing to delete."""
+
+    @abstractmethod
+    def list(self) -> list[Var]:
+        """Every variable, sorted by name, with values only for those that aren't secret."""
 
 
 class Backend(ABC):

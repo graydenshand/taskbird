@@ -44,6 +44,47 @@ unit of work keeps retries and run history simple.
 The exception is when steps need very different hardware. In that case, a small
 task on a cheap pool can enqueue the heavy work onto a bigger pool.
 
+## Environment variables
+
+Tasks read configuration, API keys, passwords and other credentials from
+environment variables:
+
+```python
+@pool.task(run_every=timedelta(hours=1))
+def sync_crm():
+    client = Client(api_key=os.environ["CRM_API_KEY"])
+    ...
+```
+
+Workers load them fresh before every run, so a change takes effect on the next
+run without a redeploy. Libraries that read their own settings from the
+environment (`DATABASE_URL`, `SENTRY_DSN`, ...) pick them up too.
+
+Variables are secret unless set with `--plain`. A secret's value is never shown
+after it's set; a plain one's is.
+
+```sh
+ezup env set CRM_API_KEY                         # a secret: prompts for the value
+ezup env set SSH_KEY < id_ed25519                # ... or reads it from stdin
+ezup env set --plain LOG_LEVEL debug             # not a secret: the value can be an argument
+ezup env list                                    # names, plain values, update times
+ezup env delete CRM_API_KEY
+ezup --backend aws env set CRM_API_KEY           # the deployment's variables
+```
+
+`ezup ui` can also list, set and delete them.
+
+Names are letters, digits and `_`, not starting with a digit. Names starting
+with `EZUP_` or `AWS_` are reserved: ezup and the AWS SDK configure workers
+with them.
+
+Each backend has its own variables. Locally they're stored unencrypted in
+`.ezup/env.json` (owner-only, git-ignored), like a `.env` file. On AWS
+they're SSM Parameter Store parameters under `/ezup-<project name>/`: secrets
+as SecureStrings, the rest as Strings. Standard parameters are free. Workers
+can read them, and the scheduler can't. They can be set before the first
+deploy, and `ezup destroy` deletes them.
+
 ## Monitoring
 
 ```sh
@@ -59,7 +100,7 @@ queue a task outside its schedule. Nothing extra is deployed for it.
 
 ```sh
 ezup --backend aws deploy                 # build + push the image, create/update the stack
-ezup --backend aws destroy                # delete everything, including run history
+ezup --backend aws destroy                # delete everything, including run history and environment variables
 ezup --backend aws enqueue default.hello  # queue a run of `default.hello`, outside its schedule
 ```
 

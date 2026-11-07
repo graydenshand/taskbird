@@ -15,7 +15,9 @@ EZUP_BACKEND=aws, EZUP_STACK and EZUP_BUCKET set:
 - Scheduler (lambda): `python -m ezup lambda-scheduler`, one `Scheduler.tick` per invocation
 
 The ECR repository lives outside the stack, because the image has to be
-pushed before the stack can reference it.
+pushed before the stack can reference it. So do environment variables (SSM
+parameters under /<stack>/), so they can be set before the first deploy;
+`ezup destroy` deletes both.
 """
 
 import base64
@@ -43,7 +45,17 @@ from ezup._runs import run_id_floor, utcnow
 from ezup._scheduler import Scheduler, downstream
 from ezup._source import source_fingerprint
 
-from .abc import Backend, BackendError, Deployment, Message, Queue, RunStore
+from .abc import (
+    Backend,
+    BackendError,
+    Deployment,
+    EnvStore,
+    Message,
+    Queue,
+    RunStore,
+    Var,
+    check_var_name,
+)
 
 # How ECS and Lambda spell each Docker platform; both run either architecture
 ECS_ARCHITECTURES = {LINUX_ARM64: "ARM64", LINUX_AMD64: "X86_64"}
@@ -161,6 +173,64 @@ class S3RunStore(RunStore):
             for page in pages
             for obj in page.get("Contents", [])
         ]
+
+
+class SSMEnvStore(EnvStore):
+    """Environment variables as SSM parameters under /<stack>/.
+
+    Secrets are SecureStrings, encrypted with the account's default aws/ssm
+    key; other variables are plain Strings. Standard parameters are free;
+    values over 4 KB are stored as advanced parameters, which aren't.
+    """
+
+    def __init__(self, ssm, stack: str):
+        self.ssm = ssm
+        self.path = env_path(stack)
+
+    def _parameters(self, decrypt: bool) -> list[dict]:
+        with _aws_errors():
+            pages = self.ssm.get_paginator("get_parameters_by_path").paginate(
+                Path=self.path.rstrip("/"), Recursive=False, WithDecryption=decrypt
+            )
+            return [param for page in pages for param in page["Parameters"]]
+
+    def values(self) -> dict[str, str]:
+        return {param["Name"].removeprefix(self.path): param["Value"] for param in self._parameters(decrypt=True)}
+
+    def put(self, name: str, value: str, secret: bool) -> None:
+        with _aws_errors():
+            self.ssm.put_parameter(
+                Name=self.path + check_var_name(name),
+                Value=value,
+                Type="SecureString" if secret else "String",
+                Overwrite=True,
+                Tier="Intelligent-Tiering",
+            )
+
+    def delete(self, name: str) -> bool:
+        with _aws_errors():
+            try:
+                self.ssm.delete_parameter(Name=self.path + check_var_name(name))
+            except self.ssm.exceptions.ParameterNotFound:
+                return False
+        return True
+
+    def list(self) -> list[Var]:
+        # Without decryption, a SecureString's value is ciphertext: it's dropped, never shown
+        found = []
+        for param in self._parameters(decrypt=False):
+            secret = param["Type"] == "SecureString"
+            name = param["Name"].removeprefix(self.path)
+            found.append(Var(name, secret, None if secret else param["Value"], param.get("LastModifiedDate")))
+        return sorted(found, key=lambda var: var.name)
+
+    def delete_all(self) -> int:
+        """Delete every variable, returning how many there were."""
+        names = [self.path + var.name for var in self.list()]
+        with _aws_errors():
+            for i in range(0, len(names), 10):  # delete_parameters takes at most 10
+                self.ssm.delete_parameters(Names=names[i : i + 10])
+        return len(names)
 
 
 class AWSBackend(Backend):
@@ -357,6 +427,11 @@ def stack_name(project: str | None) -> str:
     if project is None:
         raise DeployError("Deploying needs a project name: pass --app, or set a [project] name in pyproject.toml.")
     return "ezup-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
+
+
+def env_path(stack: str) -> str:
+    """The SSM parameter path a project's environment variables live under."""
+    return f"/{stack}/"
 
 
 def queue_name(stack: str, pool_name: str) -> str:
@@ -610,6 +685,18 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                                     "sqs:DeleteMessage",
                                 ],
                                 "Resource": {"Fn::GetAtt": [f"{id_}Queue", "Arn"]},
+                            },
+                            {
+                                # Read-only: variables are set from outside, with `ezup env set`.
+                                # SecureStrings use the aws/ssm key, which any principal
+                                # allowed to read the parameter may decrypt with.
+                                # GetParametersByPath is authorized against the path itself
+                                "Effect": "Allow",
+                                "Action": "ssm:GetParametersByPath",
+                                "Resource": _sub(
+                                    "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}"
+                                    f":parameter{env_path(stack).rstrip('/')}"
+                                ),
                             },
                             {
                                 "Effect": "Allow",
@@ -1054,7 +1141,7 @@ def deployment(project: str | None) -> Deployment:
 
 
 def destroy(project: str | None):
-    """Delete the project's stack, its run history bucket and its image repository."""
+    """Delete the project's stack, its run history bucket, its image repository and its environment variables."""
     with _aws_errors():
         session = boto3.Session()
         cfn = session.client("cloudformation")
@@ -1068,4 +1155,7 @@ def destroy(project: str | None):
             print(f"Deleted image repository {stack}.")
         except ecr.exceptions.RepositoryNotFoundException:
             pass
+    deleted = SSMEnvStore(session.client("ssm"), stack).delete_all()
+    if deleted:
+        print(f"Deleted {deleted} environment variable{'s' if deleted != 1 else ''}.")
     print(f"Destroyed {stack}.")

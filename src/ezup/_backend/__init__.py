@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from .abc import Backend, Deployment
+from .abc import Backend, Deployment, EnvStore
 
 BACKENDS = ("local", "aws")
 CLOUD_BACKENDS = ("aws",)
@@ -25,6 +25,25 @@ def make_backend(name: str, root: Path, project: str | None) -> Backend:
         from .local import LocalBackend
 
         return LocalBackend(root / ".ezup")
+    raise ValueError(f"Unknown backend {name!r}.")
+
+
+def make_env_store(name: str, root: Path, project: str | None) -> EnvStore:
+    """The environment variables of backend `name` for the project at `root` named `project`.
+
+    Unlike make_backend, this works before anything is deployed.
+    """
+    if name == "aws":
+        import boto3
+
+        from .aws import SSMEnvStore, stack_name
+
+        stack = os.environ.get("EZUP_STACK") or stack_name(project)
+        return SSMEnvStore(boto3.client("ssm"), stack)
+    if name == "local":
+        from .local import FileEnvStore
+
+        return FileEnvStore(root / ".ezup" / "env.json")
     raise ValueError(f"Unknown backend {name!r}.")
 
 

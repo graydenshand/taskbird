@@ -1,3 +1,4 @@
+import sys
 import threading
 from dataclasses import dataclass
 from functools import cached_property
@@ -6,8 +7,8 @@ from pathlib import Path
 import click
 
 from ezup import Pool
-from ezup._backend import BACKENDS, make_backend
-from ezup._backend.abc import Backend, BackendError
+from ezup._backend import BACKENDS, make_backend, make_env_store
+from ezup._backend.abc import Backend, BackendError, EnvStore, check_var_name
 from ezup._config import configured_app, find_project_root, load_app, resolve_name
 from ezup._images import ImageError
 from ezup._scheduler import Scheduler, describe_schedule, find_task
@@ -30,6 +31,13 @@ class Project:
         # needs the deployment to exist
         try:
             return make_backend(self.backend_name, self.root, self.name)
+        except BackendError as e:
+            raise click.ClickException(str(e)) from e
+
+    @cached_property
+    def env(self) -> EnvStore:
+        try:
+            return make_env_store(self.backend_name, self.root, self.name)
         except BackendError as e:
             raise click.ClickException(str(e)) from e
 
@@ -77,7 +85,7 @@ def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
         # Deployments schedule on their own, and a second scheduler would queue runs twice
         raise click.UsageError("--with-scheduler only works with the local backend.")
     pools = [project.pool(name) for name in pool_names] if pool_names else project.pools
-    loops = [Worker(project.backend, pool, project.pools).loop for pool in pools]
+    loops = [Worker(project.backend, pool, project.pools, env=project.env).loop for pool in pools]
     if with_scheduler:
         loops.append(Scheduler(project.backend, project.pools).loop)
     if not loops:
@@ -125,6 +133,88 @@ def enqueue(project: Project, task_ref: str):
     click.echo(f"Queued {task.qualified_name} as {run.run_id}")
 
 
+@cli.group()
+def env():
+    """Manage the environment variables tasks run with.
+
+    Workers set them in os.environ before each run, so changes take effect on
+    the next run. Variables are secret unless set with --plain: a secret's
+    value is never shown.
+    """
+
+
+@env.command("list")
+@click.pass_obj
+def env_list(project: Project):
+    """List variables, with values for those that aren't secret."""
+    try:
+        found = project.env.list()
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    if not found:
+        click.echo(f"No environment variables set for {project.backend_name}.")
+        return
+    rows = [("NAME", "UPDATED", "VALUE")]
+    for var in found:
+        updated = var.updated_at.astimezone().strftime("%Y-%m-%d %H:%M") if var.updated_at else "-"
+        rows.append((var.name, updated, "(secret)" if var.secret else var.value))
+    name_width = max(len(row[0]) for row in rows)
+    updated_width = max(len(row[1]) for row in rows)
+    for name, updated, value in rows:
+        click.echo(f"{name:<{name_width}}  {updated:<{updated_width}}  {value}")
+
+
+def _var_name(ctx, param, value: str) -> str:
+    try:
+        return check_var_name(value)
+    except ValueError as e:
+        raise click.BadParameter(str(e)) from e
+
+
+@env.command("set")
+@click.argument("name", callback=_var_name)
+@click.argument("value", required=False)
+@click.option("--plain", is_flag=True, help="Not a secret: its value can be shown, and given as an argument.")
+@click.pass_obj
+def env_set(project: Project, name: str, value: str | None, plain: bool):
+    """Create or overwrite the variable NAME.
+
+    Secret values are prompted for, or read from stdin, e.g.
+    `ezup env set SSH_KEY < id_ed25519`, never taken as arguments, which would
+    leave them in your shell history. Plain values can be, e.g.
+    `ezup env set --plain LOG_LEVEL debug`.
+    """
+    if value is not None and not plain:
+        raise click.UsageError("Secret values can't be given as arguments. Omit VALUE to be prompted, or use --plain.")
+    if value is None:
+        if sys.stdin.isatty():
+            value = click.prompt(f"Value for {name}", hide_input=not plain, confirmation_prompt=not plain)
+        else:
+            # One trailing newline is from `echo` or the end of a file, not the value
+            value = sys.stdin.read().removesuffix("\n")
+    if not value:
+        raise click.UsageError("Values can't be empty.")
+    try:
+        project.env.put(name, value, secret=not plain)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    click.echo(f"Set {name} ({'plain' if plain else 'secret'}) for {project.backend_name}.")
+
+
+@env.command("delete")
+@click.argument("name", callback=_var_name)
+@click.pass_obj
+def env_delete(project: Project, name: str):
+    """Delete the variable NAME."""
+    try:
+        deleted = project.env.delete(name)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    if not deleted:
+        raise click.ClickException(f"No variable named {name!r} for {project.backend_name}.")
+    click.echo(f"Deleted {name} from {project.backend_name}.")
+
+
 @cli.command()
 @click.option("--port", default=8642, show_default=True)
 @click.option("--no-browser", is_flag=True, help="Don't open the UI in a browser.")
@@ -158,13 +248,14 @@ def deploy(project: Project):
 @click.option("--yes", is_flag=True, help="Don't ask for confirmation.")
 @click.pass_obj
 def destroy(project: Project, yes: bool):
-    """Delete the deployment, including its run history and images."""
+    """Delete the deployment, including its run history, images and environment variables."""
     _require_cloud(project, "destroy")
     from ezup._backend import aws
 
     if not yes:
         click.confirm(
-            "This deletes every resource in the deployment, including run history and images. Continue?",
+            "This deletes every resource in the deployment, including run history, images and environment variables."
+            " Continue?",
             abort=True,
         )
     try:

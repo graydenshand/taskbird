@@ -4,14 +4,17 @@ Files (rather than in-memory lists) let several `ezup start` processes and
 `ezup enqueue` share queues, the same way they do in the cloud.
 """
 
+import json
+import os
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 from ezup import TaskRun
-from ezup._runs import run_id_floor
+from ezup._runs import run_id_floor, utcnow
 
-from .abc import Backend, Message, Queue, RunStore
+from .abc import Backend, EnvStore, Message, Queue, RunStore, Var, check_var_name
 
 
 def _atomic_write(path: Path, text: str):
@@ -81,6 +84,60 @@ class DirRunStore(RunStore):
         floor = run_id_floor(since)
         ids = (path.stem for path in self.root.glob("*.json"))
         return sorted(run_id for run_id in ids if run_id > floor)
+
+
+class FileEnvStore(EnvStore):
+    """Environment variables as one JSON file, readable only by its owner.
+
+    For local development: secret values are stored unencrypted, like a .env
+    file. Keep the file out of version control (`.ezup/` is git-ignored by default).
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()  # `ezup ui` serves requests on threads
+
+    def _read(self) -> dict[str, dict]:
+        try:
+            return json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return {}
+
+    def _write(self, entries: dict[str, dict]):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        # Created owner-only, so secret values are never readable by others, even briefly
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(entries, f, indent=2, sort_keys=True)
+        tmp.replace(self.path)
+
+    def values(self) -> dict[str, str]:
+        return {name: entry["value"] for name, entry in self._read().items()}
+
+    def put(self, name: str, value: str, secret: bool) -> None:
+        check_var_name(name)
+        with self._lock:
+            entries = self._read()
+            entries[name] = {"value": value, "secret": secret, "updated_at": utcnow().isoformat()}
+            self._write(entries)
+
+    def delete(self, name: str) -> bool:
+        check_var_name(name)
+        with self._lock:
+            entries = self._read()
+            if entries.pop(name, None) is None:
+                return False
+            self._write(entries)
+            return True
+
+    def list(self) -> list[Var]:
+        found = []
+        for name, entry in sorted(self._read().items()):
+            secret = entry.get("secret", True)
+            updated_at = datetime.fromisoformat(entry["updated_at"]) if entry.get("updated_at") else None
+            found.append(Var(name, secret, None if secret else entry["value"], updated_at))
+        return found
 
 
 class LocalBackend(Backend):
