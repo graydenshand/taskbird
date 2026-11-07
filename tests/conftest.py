@@ -2,22 +2,22 @@ from datetime import UTC, datetime
 
 import pytest
 
-import ezup
-from ezup._backend.local import LocalBackend
+import taskbird
+from taskbird._backend.local import LocalBackend
 
 
 @pytest.fixture(autouse=True)
 def pools():
     """Pools register themselves globally, so each test starts with none."""
-    saved = list(ezup.POOLS)
-    ezup.POOLS.clear()
-    yield ezup.POOLS
-    ezup.POOLS[:] = saved
+    saved = list(taskbird.POOLS)
+    taskbird.POOLS.clear()
+    yield taskbird.POOLS
+    taskbird.POOLS[:] = saved
 
 
 @pytest.fixture
 def backend(tmp_path):
-    return LocalBackend(tmp_path / ".ezup")
+    return LocalBackend(tmp_path / ".taskbird")
 
 
 @pytest.fixture

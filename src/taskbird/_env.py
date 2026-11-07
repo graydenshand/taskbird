@@ -17,7 +17,7 @@ _shadowed: dict[str, str | None] = {}
 def apply(values: dict[str, str]):
     """Make `values` the project's variables in `os.environ`, undoing ones no longer set.
 
-    `ezup start` runs a worker per pool on threads, which share os.environ;
+    `taskbird start` runs a worker per pool on threads, which share os.environ;
     they all load the same variables, so the lock only keeps the bookkeeping straight.
     """
     with _lock:

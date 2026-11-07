@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ezup</title>
+<title>taskbird</title>
 <style>
   :root {
     --bg: #fafafa; --panel: #ffffff; --fg: #1c1c1e; --muted: #6b6b73; --border: #e4e4e7;
@@ -462,7 +462,7 @@ function renderDeployment() {
   box.hidden = !d?.cloud;
   if (!d?.cloud) return;
   const sep = () => el("span", { class: "sep" }, "|");
-  const cmd = el("code", {}, `ezup --backend ${state.env} deploy`);
+  const cmd = el("code", {}, `taskbird --backend ${state.env} deploy`);
   if (d.error) {
     fill(box, 
       el("span", { class: "dot failed" }),
@@ -567,7 +567,7 @@ async function runNow(pool, task, button) {
 
 async function main() {
   state.project = await api("/api/project");
-  document.title = `${state.project.app} · ezup`;
+  document.title = `${state.project.app} · taskbird`;
   $("project").textContent = state.project.app;
   $("project").title = `Project ${state.project.name}`;
   const names = state.project.backends.map((b) => b.name);

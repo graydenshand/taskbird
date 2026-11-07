@@ -9,5 +9,5 @@ wheels/
 # Virtual environments
 .venv
 
-# ezup local backend state
-.ezup/
+# taskbird local backend state
+.taskbird/

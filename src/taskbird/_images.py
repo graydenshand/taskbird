@@ -4,7 +4,7 @@ Images are built for the host's platform by default, so no emulation is
 needed when the deployment target runs that architecture.
 
 The image is a uv project install on python:<version>-slim. Projects that
-need more (system packages, binaries) set `dockerfile` under [tool.ezup].
+need more (system packages, binaries) set `dockerfile` under [tool.taskbird].
 """
 
 import json
@@ -18,7 +18,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ezup._config import ezup_config
+from taskbird._config import taskbird_config
 
 UV_IMAGE = "ghcr.io/astral-sh/uv:0.13.5"
 
@@ -46,7 +46,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 DOCKERIGNORE = """\
 .git
 .venv
-.ezup
+.taskbird
 **/__pycache__
 **/*.py[oc]
 """
@@ -117,7 +117,7 @@ def build(root: Path, tag: str, platform: str, push: bool) -> str:
     logged in) and the digest is the pushed manifest's.
     """
     check_docker()
-    dockerfile = ezup_config(root).get("dockerfile")
+    dockerfile = taskbird_config(root).get("dockerfile")
     if dockerfile is None and not (root / "uv.lock").is_file():
         raise ImageError("No uv.lock found. Run `uv lock` first.")
 

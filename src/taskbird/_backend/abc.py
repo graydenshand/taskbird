@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
-from ezup import Pool, TaskRun
+from taskbird import Pool, TaskRun
 
 
 class BackendError(Exception):
@@ -93,8 +93,8 @@ class RunStore(ABC):
 VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 """Names that work as environment variables, and as cloud resource names (e.g. SSM parameter paths)."""
 
-RESERVED_PREFIXES = ("EZUP_", "AWS_")
-"""ezup configures workers with these, and the AWS SDK reads its credentials from them."""
+RESERVED_PREFIXES = ("TASKBIRD_", "AWS_")
+"""taskbird configures workers with these, and the AWS SDK reads its credentials from them."""
 
 
 def check_var_name(name: str) -> str:

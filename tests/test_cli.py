@@ -3,15 +3,15 @@ import sys
 import pytest
 from click.testing import CliRunner
 
-from ezup.cli import cli
+from taskbird.cli import cli
 
 APP = """
 from datetime import datetime, timedelta
 
-import ezup
+import taskbird
 
-etl = ezup.Pool("etl")
-reports = ezup.Pool("reports")
+etl = taskbird.Pool("etl")
+reports = taskbird.Pool("reports")
 
 
 @etl.task(run_every=timedelta(hours=1))
@@ -40,7 +40,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     def project(source: str):
-        (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.ezup]\napp = "demo_app"\n')
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.taskbird]\napp = "demo_app"\n')
         (tmp_path / "demo_app.py").write_text(source)
         return CliRunner().invoke(cli, ["tasks"])
 

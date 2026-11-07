@@ -18,13 +18,13 @@ def make_backend(name: str, root: Path, project: str | None) -> Backend:
         from .aws import AWSBackend
 
         # Deployed containers are told their stack; anywhere else, look it up
-        if "EZUP_STACK" in os.environ:
+        if "TASKBIRD_STACK" in os.environ:
             return AWSBackend.from_env()
         return AWSBackend.from_stack(project)
     if name == "local":
         from .local import LocalBackend
 
-        return LocalBackend(root / ".ezup")
+        return LocalBackend(root / ".taskbird")
     raise ValueError(f"Unknown backend {name!r}.")
 
 
@@ -38,12 +38,12 @@ def make_env_store(name: str, root: Path, project: str | None) -> EnvStore:
 
         from .aws import SSMEnvStore, stack_name
 
-        stack = os.environ.get("EZUP_STACK") or stack_name(project)
+        stack = os.environ.get("TASKBIRD_STACK") or stack_name(project)
         return SSMEnvStore(boto3.client("ssm"), stack)
     if name == "local":
         from .local import FileEnvStore
 
-        return FileEnvStore(root / ".ezup" / "env.json")
+        return FileEnvStore(root / ".taskbird" / "env.json")
     raise ValueError(f"Unknown backend {name!r}.")
 
 

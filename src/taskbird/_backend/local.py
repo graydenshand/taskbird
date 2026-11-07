@@ -1,7 +1,7 @@
 """Local backend: queues and run history as JSON files under a directory.
 
-Files (rather than in-memory lists) let several `ezup start` processes and
-`ezup enqueue` share queues, the same way they do in the cloud.
+Files (rather than in-memory lists) let several `taskbird start` processes and
+`taskbird enqueue` share queues, the same way they do in the cloud.
 """
 
 import json
@@ -11,8 +11,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from ezup import TaskRun
-from ezup._runs import run_id_floor, utcnow
+from taskbird import TaskRun
+from taskbird._runs import run_id_floor, utcnow
 
 from .abc import Backend, EnvStore, Message, Queue, RunStore, Var, check_var_name
 
@@ -90,12 +90,12 @@ class FileEnvStore(EnvStore):
     """Environment variables as one JSON file, readable only by its owner.
 
     For local development: secret values are stored unencrypted, like a .env
-    file. Keep the file out of version control (`.ezup/` is git-ignored by default).
+    file. Keep the file out of version control (`.taskbird/` is git-ignored by default).
     """
 
     def __init__(self, path: Path):
         self.path = path
-        self._lock = threading.Lock()  # `ezup ui` serves requests on threads
+        self._lock = threading.Lock()  # `taskbird ui` serves requests on threads
 
     def _read(self) -> dict[str, dict]:
         try:
@@ -141,7 +141,7 @@ class FileEnvStore(EnvStore):
 
 
 class LocalBackend(Backend):
-    """Everything under one directory, `.ezup/` in the project root by default."""
+    """Everything under one directory, `.taskbird/` in the project root by default."""
 
     def __init__(self, root: Path):
         self.root = root

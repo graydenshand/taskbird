@@ -3,9 +3,9 @@
 ```python
 import os
 
-import ezup
+import taskbird
 
-pool = ezup.Pool('default')
+pool = taskbird.Pool('default')
 
 @pool.task(run_every=timedelta(minutes=5))
 def check_the_weather():
@@ -13,12 +13,12 @@ def check_the_weather():
         print("Still raining")
     else:
         # SDK provides hooks for common functionality like notifications
-        ezup.notify.send_email("It's not raining anymore!", "admin@acme.co")
+        taskbird.notify.send_email("It's not raining anymore!", "admin@acme.co")
 
 
 @pool.task(run_every=timedelta(hours=1))
 def sync_crm():
-    # Set with `ezup env set CRM_API_KEY`
+    # Set with `taskbird env set CRM_API_KEY`
     client = Client(api_key=os.environ["CRM_API_KEY"])
 ```
 """

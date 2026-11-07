@@ -6,14 +6,14 @@ from pathlib import Path
 
 import click
 
-from ezup import Pool
-from ezup._backend import BACKENDS, make_backend, make_env_store
-from ezup._backend.abc import Backend, BackendError, EnvStore, check_var_name
-from ezup._config import configured_app, find_project_root, load_app, resolve_name
-from ezup._images import ImageError
-from ezup._scheduler import Scheduler, describe_schedule, find_task
-from ezup._scheduler import enqueue as enqueue_run
-from ezup._worker import Worker
+from taskbird import Pool
+from taskbird._backend import BACKENDS, make_backend, make_env_store
+from taskbird._backend.abc import Backend, BackendError, EnvStore, check_var_name
+from taskbird._config import configured_app, find_project_root, load_app, resolve_name
+from taskbird._images import ImageError
+from taskbird._scheduler import Scheduler, describe_schedule, find_task
+from taskbird._scheduler import enqueue as enqueue_run
+from taskbird._worker import Worker
 
 
 @dataclass
@@ -51,25 +51,25 @@ class Project:
 @click.group()
 @click.option(
     "--app",
-    envvar="EZUP_APP",
-    help="Module that defines your pools. Defaults to [tool.ezup] app in pyproject.toml.",
+    envvar="TASKBIRD_APP",
+    help="Module that defines your pools. Defaults to [tool.taskbird] app in pyproject.toml.",
 )
 @click.option(
     "--backend",
-    envvar="EZUP_BACKEND",
+    envvar="TASKBIRD_BACKEND",
     type=click.Choice(BACKENDS),
     default="local",
     show_default=True,
 )
 @click.pass_context
 def cli(ctx: click.Context, app: str | None, backend: str):
-    """EZUP CLI"""
+    """taskbird CLI"""
     root = find_project_root(Path.cwd())
     name = resolve_name(root, app)
     app = app or configured_app(root)
     if app is None:
         raise click.UsageError(
-            "No app configured. Set `app` under [tool.ezup] in pyproject.toml, or pass --app / EZUP_APP."
+            "No app configured. Set `app` under [tool.taskbird] in pyproject.toml, or pass --app / TASKBIRD_APP."
         )
     root = root or Path.cwd()
     ctx.obj = Project(root=root, app=app, name=name, pools=load_app(app, root), backend_name=backend)
@@ -180,9 +180,9 @@ def env_set(project: Project, name: str, value: str | None, plain: bool):
     """Create or overwrite the variable NAME.
 
     Secret values are prompted for, or read from stdin, e.g.
-    `ezup env set SSH_KEY < id_ed25519`, never taken as arguments, which would
+    `taskbird env set SSH_KEY < id_ed25519`, never taken as arguments, which would
     leave them in your shell history. Plain values can be, e.g.
-    `ezup env set --plain LOG_LEVEL debug`.
+    `taskbird env set --plain LOG_LEVEL debug`.
     """
     if value is not None and not plain:
         raise click.UsageError("Secret values can't be given as arguments. Omit VALUE to be prompted, or use --plain.")
@@ -221,14 +221,14 @@ def env_delete(project: Project, name: str):
 @click.pass_obj
 def ui(project: Project, port: int, no_browser: bool):
     """Serve a local web UI for browsing runs and triggering tasks."""
-    from ezup._ui import serve
+    from taskbird._ui import serve
 
     serve(project, port=port, open_browser=not no_browser)
 
 
 def _require_cloud(project: Project, command: str):
     if project.backend_name == "local":
-        raise click.UsageError(f"Choose a cloud backend, e.g. `ezup --backend aws {command}`.")
+        raise click.UsageError(f"Choose a cloud backend, e.g. `taskbird --backend aws {command}`.")
 
 
 @cli.command()
@@ -236,7 +236,7 @@ def _require_cloud(project: Project, command: str):
 def deploy(project: Project):
     """Build the project image and deploy it."""
     _require_cloud(project, "deploy")
-    from ezup._backend import aws
+    from taskbird._backend import aws
 
     try:
         aws.deploy(project.root, project.name, project.app, project.pools)
@@ -250,7 +250,7 @@ def deploy(project: Project):
 def destroy(project: Project, yes: bool):
     """Delete the deployment, including its run history, images and environment variables."""
     _require_cloud(project, "destroy")
-    from ezup._backend import aws
+    from taskbird._backend import aws
 
     if not yes:
         click.confirm(
@@ -268,6 +268,6 @@ def destroy(project: Project, yes: bool):
 @click.pass_obj
 def lambda_scheduler(project: Project):
     """Serve scheduler ticks as the deployment's AWS Lambda function."""
-    from ezup._backend.aws import serve_lambda_scheduler
+    from taskbird._backend.aws import serve_lambda_scheduler
 
     serve_lambda_scheduler(project.backend, project.pools)

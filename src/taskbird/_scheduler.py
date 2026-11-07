@@ -2,9 +2,9 @@ import math
 import time
 from datetime import UTC, datetime, timedelta
 
-from ezup import Pool, Task, TaskRun
-from ezup._backend.abc import Backend
-from ezup._runs import utcnow
+from taskbird import Pool, Task, TaskRun
+from taskbird._backend.abc import Backend
+from taskbird._runs import utcnow
 
 
 def _duration(td: timedelta) -> str:

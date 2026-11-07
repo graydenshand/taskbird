@@ -8,16 +8,16 @@
   worker itself when it queues runs for a pool scaled to zero, since waiting
   for SQS metrics to trigger scale-out can take minutes.
 
-Every container runs the project image with ezup's own CLI and EZUP_APP,
-EZUP_BACKEND=aws, EZUP_STACK and EZUP_BUCKET set:
+Every container runs the project image with taskbird's own CLI and TASKBIRD_APP,
+TASKBIRD_BACKEND=aws, TASKBIRD_STACK and TASKBIRD_BUCKET set:
 
-- Worker (fargate service per pool): `python -m ezup start --pool <name>`
-- Scheduler (lambda): `python -m ezup lambda-scheduler`, one `Scheduler.tick` per invocation
+- Worker (fargate service per pool): `python -m taskbird start --pool <name>`
+- Scheduler (lambda): `python -m taskbird lambda-scheduler`, one `Scheduler.tick` per invocation
 
 The ECR repository lives outside the stack, because the image has to be
 pushed before the stack can reference it. So do environment variables (SSM
 parameters under /<stack>/), so they can be set before the first deploy;
-`ezup destroy` deletes both.
+`taskbird destroy` deletes both.
 """
 
 import base64
@@ -38,12 +38,12 @@ from urllib.request import Request, urlopen
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from ezup import Pool, TaskRun
-from ezup._config import ezup_config
-from ezup._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
-from ezup._runs import run_id_floor, utcnow
-from ezup._scheduler import Scheduler, downstream
-from ezup._source import source_fingerprint
+from taskbird import Pool, TaskRun
+from taskbird._config import taskbird_config
+from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
+from taskbird._runs import run_id_floor, utcnow
+from taskbird._scheduler import Scheduler, downstream
+from taskbird._source import source_fingerprint
 
 from .abc import (
     Backend,
@@ -71,7 +71,7 @@ MAX_RECEIVES = 3
 MAX_PROTECTION = 2880
 
 # Runs the scheduler queued, published per pool so scaling sees them right away
-METRIC_NAMESPACE = "ezup"
+METRIC_NAMESPACE = "taskbird"
 QUEUED_METRIC = "Queued"
 
 MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue")
@@ -249,7 +249,7 @@ class AWSBackend(Backend):
     @classmethod
     def from_env(cls) -> AWSBackend:
         """The backend a deployed container is configured for."""
-        return cls(os.environ["EZUP_STACK"], os.environ["EZUP_BUCKET"])
+        return cls(os.environ["TASKBIRD_STACK"], os.environ["TASKBIRD_BUCKET"])
 
     @classmethod
     def from_stack(cls, project: str | None) -> AWSBackend:
@@ -260,7 +260,7 @@ class AWSBackend(Backend):
                 outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)
             except ClientError as e:
                 if "does not exist" in str(e):
-                    raise DeployError(f"{stack} isn't deployed. Run `ezup --backend aws deploy` first.") from None
+                    raise DeployError(f"{stack} isn't deployed. Run `taskbird --backend aws deploy` first.") from None
                 raise
         bucket = next(
             output["OutputValue"]
@@ -279,7 +279,7 @@ class AWSBackend(Backend):
                 if e.response["Error"]["Code"] not in MISSING_QUEUE_CODES:
                     raise
                 raise DeployError(
-                    f"Pool {pool_name!r} isn't deployed. Run `ezup --backend aws deploy` first."
+                    f"Pool {pool_name!r} isn't deployed. Run `taskbird --backend aws deploy` first."
                 ) from None
             self._queues[pool_name] = SQSQueue(self.sqs, url["QueueUrl"])
         return self._queues[pool_name]
@@ -426,7 +426,7 @@ def stack_name(project: str | None) -> str:
     """The CloudFormation stack (and ECR repository) name for a project."""
     if project is None:
         raise DeployError("Deploying needs a project name: pass --app, or set a [project] name in pyproject.toml.")
-    return "ezup-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
+    return "taskbird-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
 
 
 def env_path(stack: str) -> str:
@@ -497,7 +497,7 @@ class Network:
 
 
 def find_network(ec2, config: dict) -> Network:
-    """The subnets under [tool.ezup.aws], else the default VPC's.
+    """The subnets under [tool.taskbird.aws], else the default VPC's.
 
     Default VPC subnets are public, so workers get public IPs to reach AWS
     APIs and ECR without a NAT gateway. Inbound traffic is still blocked.
@@ -506,7 +506,9 @@ def find_network(ec2, config: dict) -> Network:
     if subnets is None:
         vpcs = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
         if not vpcs:
-            raise DeployError("This region has no default VPC. Set `subnets` under [tool.ezup.aws] in pyproject.toml.")
+            raise DeployError(
+                "This region has no default VPC. Set `subnets` under [tool.taskbird.aws] in pyproject.toml."
+            )
         vpc_id = vpcs[0]["VpcId"]
         response = ec2.describe_subnets(
             Filters=[
@@ -518,7 +520,7 @@ def find_network(ec2, config: dict) -> Network:
     else:
         vpc_ids = {s["VpcId"] for s in ec2.describe_subnets(SubnetIds=subnets)["Subnets"]}
         if len(vpc_ids) != 1:
-            raise DeployError("The subnets under [tool.ezup.aws] must all be in one VPC.")
+            raise DeployError("The subnets under [tool.taskbird.aws] must all be in one VPC.")
         vpc_id = vpc_ids.pop()
     return Network(vpc_id, subnets, config.get("assign_public_ip", True))
 
@@ -664,7 +666,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
         },
         f"{id_}LogGroup": {
             "Type": "AWS::Logs::LogGroup",
-            "Properties": {"LogGroupName": f"/ezup/{stack}/{pool.pool_name}", "RetentionInDays": 30},
+            "Properties": {"LogGroupName": f"/taskbird/{stack}/{pool.pool_name}", "RetentionInDays": 30},
         },
         f"{id_}TaskRole": {
             "Type": "AWS::IAM::Role",
@@ -673,7 +675,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                 **({"ManagedPolicyArns": pool.policies} if pool.policies else {}),
                 "Policies": [
                     _policy(
-                        "ezup-worker",
+                        "taskbird-worker",
                         [
                             *_bucket_statements("s3:GetObject", "s3:PutObject"),
                             {
@@ -687,7 +689,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                                 "Resource": {"Fn::GetAtt": [f"{id_}Queue", "Arn"]},
                             },
                             {
-                                # Read-only: variables are set from outside, with `ezup env set`.
+                                # Read-only: variables are set from outside, with `taskbird env set`.
                                 # SecureStrings use the aws/ssm key, which any principal
                                 # allowed to read the parameter may decrypt with.
                                 # GetParametersByPath is authorized against the path itself
@@ -730,7 +732,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                         "Name": "worker",
                         "Image": image.uri,
                         "Essential": True,
-                        "Command": ["python", "-m", "ezup", "start", "--pool", pool.pool_name],
+                        "Command": ["python", "-m", "taskbird", "start", "--pool", pool.pool_name],
                         "Environment": [{"Name": k, "Value": v} for k, v in env.items()],
                         "LogConfiguration": {
                             "LogDriver": "awslogs",
@@ -763,7 +765,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                 "DeploymentConfiguration": {"DeploymentCircuitBreaker": {"Enable": True, "Rollback": True}},
                 "EnableECSManagedTags": True,
                 "PropagateTags": "SERVICE",
-                "Tags": [{"Key": "ezup:pool", "Value": pool.pool_name}],
+                "Tags": [{"Key": "taskbird:pool", "Value": pool.pool_name}],
             },
         },
     }
@@ -816,7 +818,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
         f"{id_}BacklogAlarm": {
             "Type": "AWS::CloudWatch::Alarm",
             "Properties": {
-                "AlarmDescription": f"Scale out ezup pool {pool.pool_name}",
+                "AlarmDescription": f"Scale out taskbird pool {pool.pool_name}",
                 "Metrics": _backlog_metrics(stack, pool.pool_name, f"{id_}Queue"),
                 "ComparisonOperator": "GreaterThanOrEqualToThreshold",
                 "Threshold": 1,
@@ -828,7 +830,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
         f"{id_}IdleAlarm": {
             "Type": "AWS::CloudWatch::Alarm",
             "Properties": {
-                "AlarmDescription": f"Scale in ezup pool {pool.pool_name}",
+                "AlarmDescription": f"Scale in taskbird pool {pool.pool_name}",
                 "Metrics": _backlog_metrics(stack, pool.pool_name, f"{id_}Queue"),
                 "ComparisonOperator": "LessThanThreshold",
                 "Threshold": 1,
@@ -862,15 +864,15 @@ def build_template(
             raise DeployError(f"Pool name {pool.pool_name!r} is too long for project {stack!r}.")
 
     env = {
-        "EZUP_APP": app,
-        "EZUP_BACKEND": "aws",
-        "EZUP_STACK": stack,
-        "EZUP_BUCKET": {"Ref": "Bucket"},
+        "TASKBIRD_APP": app,
+        "TASKBIRD_BACKEND": "aws",
+        "TASKBIRD_STACK": stack,
+        "TASKBIRD_BUCKET": {"Ref": "Bucket"},
         "PYTHONUNBUFFERED": "1",
     }
     resources = {
         # Retained so the stack can be deleted without emptying it first;
-        # `ezup destroy` empties and deletes it afterwards
+        # `taskbird destroy` empties and deletes it afterwards
         "Bucket": {
             "Type": "AWS::S3::Bucket",
             "DeletionPolicy": "Retain",
@@ -897,13 +899,13 @@ def build_template(
         "SecurityGroup": {
             "Type": "AWS::EC2::SecurityGroup",
             "Properties": {
-                "GroupDescription": f"ezup workers for {stack}: outbound only",
+                "GroupDescription": f"taskbird workers for {stack}: outbound only",
                 "VpcId": network.vpc_id,
             },
         },
         "SchedulerLogGroup": {
             "Type": "AWS::Logs::LogGroup",
-            "Properties": {"LogGroupName": f"/ezup/{stack}/scheduler", "RetentionInDays": 30},
+            "Properties": {"LogGroupName": f"/taskbird/{stack}/scheduler", "RetentionInDays": 30},
         },
         "SchedulerRole": {
             "Type": "AWS::IAM::Role",
@@ -914,7 +916,7 @@ def build_template(
                 ],
                 "Policies": [
                     _policy(
-                        "ezup-scheduler",
+                        "taskbird-scheduler",
                         [
                             *_bucket_statements("s3:GetObject", "s3:PutObject"),
                             {
@@ -949,7 +951,7 @@ def build_template(
                 "Code": {"ImageUri": image.uri},
                 "Architectures": [LAMBDA_ARCHITECTURES[image.platform]],
                 "ImageConfig": {
-                    "EntryPoint": ["python", "-m", "ezup"],
+                    "EntryPoint": ["python", "-m", "taskbird"],
                     "Command": ["lambda-scheduler"],
                 },
                 "Role": {"Fn::GetAtt": ["SchedulerRole", "Arn"]},
@@ -983,11 +985,11 @@ def build_template(
         resources |= _pool_resources(stack, pool, image, network, env, targets)
     return {
         "AWSTemplateFormatVersion": "2010-09-09",
-        "Description": f"ezup deployment of {stack}",
+        "Description": f"taskbird deployment of {stack}",
         "Resources": resources,
         "Outputs": {
             "Bucket": {"Value": {"Ref": "Bucket"}},
-            # Read back by `ezup ui` to show what's deployed
+            # Read back by `taskbird ui` to show what's deployed
             "Image": {"Value": image.uri},
             **({"Source": {"Value": source}} if source else {}),
         },
@@ -1072,7 +1074,7 @@ def apply_stack(session, stack: str, template: dict):
         "StackName": stack,
         "TemplateBody": body,
         "Capabilities": ["CAPABILITY_IAM"],
-        "Tags": [{"Key": "ezup:project", "Value": stack}],
+        "Tags": [{"Key": "taskbird:project", "Value": stack}],
     }
     if status is None:
         print(f"Creating stack {stack}...")
@@ -1109,7 +1111,7 @@ def deploy(root: Path, project: str | None, app: str, pools: list[Pool]):
         session = boto3.Session()
         stack = stack_name(project)
         image = push_image(session.client("ecr"), root, stack)
-        network = find_network(session.client("ec2"), ezup_config(root).get("aws", {}))
+        network = find_network(session.client("ec2"), taskbird_config(root).get("aws", {}))
         template = build_template(stack, app, pools, image, network, source_fingerprint(root))
         apply_stack(session, stack, template)
     print(f"Deployed {stack} ({image.uri}).")

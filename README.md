@@ -1,4 +1,4 @@
-# ezup
+# taskbird
 
 The easy orchestrator for Python.
 
@@ -64,33 +64,33 @@ Variables are secret unless set with `--plain`. A secret's value is never shown
 after it's set; a plain one's is.
 
 ```sh
-ezup env set CRM_API_KEY                         # a secret: prompts for the value
-ezup env set SSH_KEY < id_ed25519                # ... or reads it from stdin
-ezup env set --plain LOG_LEVEL debug             # not a secret: the value can be an argument
-ezup env list                                    # names, plain values, update times
-ezup env delete CRM_API_KEY
-ezup --backend aws env set CRM_API_KEY           # the deployment's variables
+taskbird env set CRM_API_KEY                         # a secret: prompts for the value
+taskbird env set SSH_KEY < id_ed25519                # ... or reads it from stdin
+taskbird env set --plain LOG_LEVEL debug             # not a secret: the value can be an argument
+taskbird env list                                    # names, plain values, update times
+taskbird env delete CRM_API_KEY
+taskbird --backend aws env set CRM_API_KEY           # the deployment's variables
 ```
 
-`ezup ui` can also list, set and delete them.
+`taskbird ui` can also list, set and delete them.
 
 Names are letters, digits and `_`, not starting with a digit. Names starting
-with `EZUP_` or `AWS_` are reserved: ezup and the AWS SDK configure workers
+with `TASKBIRD_` or `AWS_` are reserved: taskbird and the AWS SDK configure workers
 with them.
 
 Each backend has its own variables. Locally they're stored unencrypted in
-`.ezup/env.json` (owner-only, git-ignored), like a `.env` file. On AWS
-they're SSM Parameter Store parameters under `/ezup-<project name>/`: secrets
+`.taskbird/env.json` (owner-only, git-ignored), like a `.env` file. On AWS
+they're SSM Parameter Store parameters under `/taskbird-<project name>/`: secrets
 as SecureStrings, the rest as Strings. Standard parameters are free. Workers
 can read them, and the scheduler can't. They can be set before the first
-deploy, and `ezup destroy` deletes them.
+deploy, and `taskbird destroy` deletes them.
 
 ## Monitoring
 
 ```sh
-ezup tasks               # list every task, as <pool>.<task>, and what triggers it
-ezup ui                  # browse run history for the local backend
-ezup --backend aws ui    # ... or a deployment, using your own AWS credentials
+taskbird tasks               # list every task, as <pool>.<task>, and what triggers it
+taskbird ui                  # browse run history for the local backend
+taskbird --backend aws ui    # ... or a deployment, using your own AWS credentials
 ```
 
 Serves a page on localhost that lists recent runs, shows their errors, and can
@@ -99,20 +99,20 @@ queue a task outside its schedule. Nothing extra is deployed for it.
 ## Deploying to AWS
 
 ```sh
-ezup --backend aws deploy                 # build + push the image, create/update the stack
-ezup --backend aws destroy                # delete everything, including run history and environment variables
-ezup --backend aws enqueue default.hello  # queue a run of `default.hello`, outside its schedule
+taskbird --backend aws deploy                 # build + push the image, create/update the stack
+taskbird --backend aws destroy                # delete everything, including run history and environment variables
+taskbird --backend aws enqueue default.hello  # queue a run of `default.hello`, outside its schedule
 ```
 
 Uses your normal AWS credentials and region (`AWS_PROFILE`, `AWS_REGION`, ...)
-and needs Docker. Each project becomes one CloudFormation stack, `ezup-<project name>`:
+and needs Docker. Each project becomes one CloudFormation stack, `taskbird-<project name>`:
 an S3 bucket for run history, an SQS queue and Fargate service per pool, and a
 Lambda scheduler that EventBridge invokes every minute.
 
 Pools set their size and scaling:
 
 ```python
-pool = ezup.Pool(
+pool = taskbird.Pool(
     "etl",
     cpu=1,
     memory=2,
@@ -127,7 +127,7 @@ Workers run in the default VPC's public subnets (outbound only, no NAT gateway).
 To use other subnets:
 
 ```toml
-[tool.ezup.aws]
+[tool.taskbird.aws]
 subnets = ["subnet-0123...", "subnet-4567..."]
 assign_public_ip = false  # private subnets need a NAT gateway or VPC endpoints
 ```

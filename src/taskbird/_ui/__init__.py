@@ -1,4 +1,4 @@
-"""`ezup ui`: a local web UI for run history.
+"""`taskbird ui`: a local web UI for run history.
 
 Runs on the user's machine with their own credentials and reads the backend
 directly, the same way the CLI does, so a deployment needs no extra
@@ -27,15 +27,15 @@ from importlib.resources import files
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from ezup import Pool, TaskRun
-from ezup._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend, make_env_store
-from ezup._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
-from ezup._runs import TERMINAL, utcnow
-from ezup._scheduler import describe_schedule, enqueue, find_task
-from ezup._source import source_fingerprint
+from taskbird import Pool, TaskRun
+from taskbird._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend, make_env_store
+from taskbird._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
+from taskbird._runs import TERMINAL, utcnow
+from taskbird._scheduler import describe_schedule, enqueue, find_task
+from taskbird._source import source_fingerprint
 
 if TYPE_CHECKING:
-    from ezup.cli import Project
+    from taskbird.cli import Project
 
 # Run ids are uuids; anything else is refused before it reaches a file path or S3 key
 LOG_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/log")
@@ -324,7 +324,7 @@ def serve(project: Project, port: int, open_browser: bool = True):
     # Loopback only: the UI acts with the user's own credentials
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, allowed))
     url = f"http://localhost:{port}"
-    print(f"ezup ui for {app.info['name']} ({project.backend_name}) at {url}  (Ctrl+C to stop)")
+    print(f"taskbird ui for {app.info['name']} ({project.backend_name}) at {url}  (Ctrl+C to stop)")
     if open_browser:
         threading.Timer(0.3, webbrowser.open, [url]).start()
     try:

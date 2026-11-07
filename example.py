@@ -1,9 +1,9 @@
 import os
 from datetime import datetime, timedelta
 
-import ezup
+import taskbird
 
-pool = ezup.Pool("default")
+pool = taskbird.Pool("default")
 
 
 @pool.task(run_every=timedelta(seconds=60))

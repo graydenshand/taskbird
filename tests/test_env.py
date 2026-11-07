@@ -6,14 +6,14 @@ from click.testing import CliRunner
 from test_aws_template import worker_statements
 from test_cli import APP
 
-import ezup
-from ezup import Status, _env
-from ezup._backend.aws import Network, SSMEnvStore, build_template
-from ezup._backend.local import FileEnvStore
-from ezup._images import LINUX_ARM64, Image
-from ezup._scheduler import enqueue
-from ezup._worker import Worker
-from ezup.cli import cli
+import taskbird
+from taskbird import Status, _env
+from taskbird._backend.aws import Network, SSMEnvStore, build_template
+from taskbird._backend.local import FileEnvStore
+from taskbird._images import LINUX_ARM64, Image
+from taskbird._scheduler import enqueue
+from taskbird._worker import Worker
+from taskbird.cli import cli
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +27,7 @@ def clean_environ(monkeypatch):
 
 @pytest.fixture
 def store(tmp_path):
-    return FileEnvStore(tmp_path / ".ezup" / "env.json")
+    return FileEnvStore(tmp_path / ".taskbird" / "env.json")
 
 
 def test_file_store_round_trip(store):
@@ -55,7 +55,7 @@ def test_file_store_is_owner_only(store):
 
 
 @pytest.mark.parametrize(
-    "name", ["", "../escape", "has space", "a/b", "a.b", "a-b", "1ABC", "x" * 129, "EZUP_STACK", "aws_region"]
+    "name", ["", "../escape", "has space", "a/b", "a.b", "a-b", "1ABC", "x" * 129, "TASKBIRD_STACK", "aws_region"]
 )
 def test_invalid_names_are_rejected(store, name):
     with pytest.raises(ValueError):
@@ -102,13 +102,13 @@ class FakeSSM:
 
 def test_ssm_store_stores_secrets_as_secure_strings():
     ssm = FakeSSM()
-    store = SSMEnvStore(ssm, "ezup-demo")
+    store = SSMEnvStore(ssm, "taskbird-demo")
     store.put("API_KEY", "hunter2", secret=True)
     store.put("LOG_LEVEL", "debug", secret=False)
-    ssm.params["/ezup-other/API_KEY"] = ("not ours", "SecureString")
+    ssm.params["/taskbird-other/API_KEY"] = ("not ours", "SecureString")
 
-    assert ssm.params["/ezup-demo/API_KEY"] == ("hunter2", "SecureString")
-    assert ssm.params["/ezup-demo/LOG_LEVEL"] == ("debug", "String")
+    assert ssm.params["/taskbird-demo/API_KEY"] == ("hunter2", "SecureString")
+    assert ssm.params["/taskbird-demo/LOG_LEVEL"] == ("debug", "String")
     assert store.values() == {"API_KEY": "hunter2", "LOG_LEVEL": "debug"}
     assert [(var.name, var.secret, var.value) for var in store.list()] == [
         ("API_KEY", True, None),
@@ -135,7 +135,7 @@ def test_apply_sets_removes_and_restores(monkeypatch):
 
 def test_worker_runs_tasks_with_the_current_variables(pools, backend, store, all_runs):
     seen = []
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task()
     def hello():
@@ -157,14 +157,14 @@ def test_worker_runs_tasks_with_the_current_variables(pools, backend, store, all
 
 
 def test_a_run_fails_when_variables_cant_be_loaded(pools, backend, all_runs):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task()
     def hello(): ...
 
     class Unreachable(FileEnvStore):
         def values(self):
-            raise ezup._backend.abc.BackendError("SSM is down")
+            raise taskbird._backend.abc.BackendError("SSM is down")
 
     enqueue(backend, pool, "hello")
     Worker(backend, pool, pools, env=Unreachable(None)).poll(timeout=0)
@@ -182,16 +182,16 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "modules", dict(sys.modules))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("EZUP_BACKEND", raising=False)
-    monkeypatch.delenv("EZUP_APP", raising=False)
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.ezup]\napp = "demo_app"\n')
+    monkeypatch.delenv("TASKBIRD_BACKEND", raising=False)
+    monkeypatch.delenv("TASKBIRD_APP", raising=False)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.taskbird]\napp = "demo_app"\n')
     (tmp_path / "demo_app.py").write_text(APP)
     return tmp_path
 
 
 def test_cli_set_list_delete(project):
     runner = CliRunner()
-    store = FileEnvStore(project / ".ezup" / "env.json")
+    store = FileEnvStore(project / ".taskbird" / "env.json")
 
     # Not a terminal, so the value comes from stdin; echo's newline isn't part of it
     result = runner.invoke(cli, ["env", "set", "API_KEY"], input="hunter2\n")
@@ -231,10 +231,10 @@ def test_cli_set_rejects_bad_input(project, args, stdin):
 
 
 def test_workers_may_read_only_their_projects_variables(pools):
-    ezup.Pool("etl")
+    taskbird.Pool("etl")
 
     template = build_template(
-        "ezup-demo",
+        "taskbird-demo",
         "app",
         pools,
         Image("example@sha256:0", LINUX_ARM64),
@@ -246,6 +246,8 @@ def test_workers_may_read_only_their_projects_variables(pools):
         {
             "Effect": "Allow",
             "Action": "ssm:GetParametersByPath",
-            "Resource": {"Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ezup-demo"},
+            "Resource": {
+                "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/taskbird-demo"
+            },
         }
     ]

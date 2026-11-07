@@ -1,10 +1,10 @@
 import sys
 import traceback
 
-from ezup import Pool, Status, TaskRun, _env
-from ezup._backend.abc import Backend, EnvStore
-from ezup._logs import capture
-from ezup._scheduler import downstream, enqueue
+from taskbird import Pool, Status, TaskRun, _env
+from taskbird._backend.abc import Backend, EnvStore
+from taskbird._logs import capture
+from taskbird._scheduler import downstream, enqueue
 
 
 class Worker:

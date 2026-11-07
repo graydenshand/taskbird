@@ -1,9 +1,9 @@
 import pytest
 
-import ezup
-from ezup import Status
-from ezup._scheduler import enqueue
-from ezup._worker import Worker
+import taskbird
+from taskbird import Status
+from taskbird._scheduler import enqueue
+from taskbird._worker import Worker
 
 
 @pytest.fixture
@@ -23,7 +23,7 @@ def drain(backend, pools, all_runs):
 
 
 def test_run_after_must_be_a_defined_task(pools):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     with pytest.raises(ValueError, match="must be a task function"):
 
@@ -33,7 +33,7 @@ def test_run_after_must_be_a_defined_task(pools):
 
 def test_success_queues_downstream_in_another_pool(pools, backend, drain, all_runs):
     calls = []
-    etl, reports = ezup.Pool("etl"), ezup.Pool("reports")
+    etl, reports = taskbird.Pool("etl"), taskbird.Pool("reports")
 
     @etl.task()
     def ingest():
@@ -55,7 +55,7 @@ def test_success_queues_downstream_in_another_pool(pools, backend, drain, all_ru
 
 def test_chains_and_fans_out(pools, backend, drain, all_runs):
     calls = []
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task()
     def ingest():
@@ -81,7 +81,7 @@ def test_chains_and_fans_out(pools, backend, drain, all_runs):
 
 
 def test_failure_queues_nothing(pools, backend, drain, all_runs):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task()
     def ingest():
@@ -98,8 +98,8 @@ def test_failure_queues_nothing(pools, backend, drain, all_runs):
 
 def test_one_failed_enqueue_doesnt_stop_the_rest(pools, backend, all_runs, monkeypatch, capsys):
     # Defined first, so its enqueue fails before the other one is tried
-    broken = ezup.Pool("broken")
-    pool = ezup.Pool("default")
+    broken = taskbird.Pool("broken")
+    pool = taskbird.Pool("default")
 
     @pool.task()
     def ingest(): ...

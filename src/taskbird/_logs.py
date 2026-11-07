@@ -1,6 +1,6 @@
 """Capturing a run's output.
 
-Workers for several pools can share a process (`ezup start` runs one per
+Workers for several pools can share a process (`taskbird start` runs one per
 thread), so output can't be captured by swapping sys.stdout per run. Instead
 sys.stdout and sys.stderr are replaced once with tees that copy writes to
 the current thread's run log, if it has one, and always pass them through,
@@ -48,7 +48,7 @@ class RunLog:
     def text(self) -> str:
         with self._lock:
             if self._dropped:
-                return f"[ezup: {self._dropped} earlier characters dropped]\n{self._text}"
+                return f"[taskbird: {self._dropped} earlier characters dropped]\n{self._text}"
             return self._text
 
 
@@ -117,7 +117,7 @@ def capture(save: Callable[[str], None], interval: float = FLUSH_INTERVAL):
                 save(log.text())
             except Exception:  # noqa: BLE001
                 # Straight to the real stream: writing to sys.stderr would land in the log
-                sys.__stderr__.write(f"ezup: couldn't save run log\n{traceback.format_exc()}")
+                sys.__stderr__.write(f"taskbird: couldn't save run log\n{traceback.format_exc()}")
             else:
                 saved = version
 

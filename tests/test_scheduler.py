@@ -1,13 +1,13 @@
 from datetime import UTC, datetime, timedelta
 
-import ezup
-from ezup._scheduler import Scheduler, due_at
+import taskbird
+from taskbird._scheduler import Scheduler, due_at
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def test_run_every_is_due_once_per_slot(pools):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task(run_every=timedelta(minutes=5))
     def job(): ...
@@ -20,7 +20,7 @@ def test_run_every_is_due_once_per_slot(pools):
 
 
 def test_run_once_is_due_in_its_window(pools):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task(run_once=T0 + timedelta(minutes=1))
     def job(): ...
@@ -31,7 +31,7 @@ def test_run_once_is_due_in_its_window(pools):
 
 
 def test_tick_queues_due_runs(pools, backend):
-    pool = ezup.Pool("default")
+    pool = taskbird.Pool("default")
 
     @pool.task(run_every=timedelta(minutes=1))
     def job(): ...

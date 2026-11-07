@@ -5,7 +5,7 @@ import tomllib
 from importlib import import_module
 from pathlib import Path
 
-from ezup import POOLS, Pool
+from taskbird import POOLS, Pool
 
 
 def find_project_root(start: Path) -> Path | None:
@@ -21,9 +21,9 @@ def _pyproject(root: Path) -> dict:
         return tomllib.load(f)
 
 
-def ezup_config(root: Path) -> dict:
-    """The [tool.ezup] table in pyproject.toml."""
-    return _pyproject(root).get("tool", {}).get("ezup", {})
+def taskbird_config(root: Path) -> dict:
+    """The [tool.taskbird] table in pyproject.toml."""
+    return _pyproject(root).get("tool", {}).get("taskbird", {})
 
 
 def project_name(root: Path) -> str:
@@ -47,10 +47,10 @@ def resolve_name(root: Path | None, app: str | None) -> str | None:
 
 
 def configured_app(root: Path | None) -> str | None:
-    """The `app` module named under [tool.ezup] in pyproject.toml."""
+    """The `app` module named under [tool.taskbird] in pyproject.toml."""
     if root is None:
         return None
-    return ezup_config(root).get("app")
+    return taskbird_config(root).get("app")
 
 
 def load_app(app: str, root: Path) -> list[Pool]:

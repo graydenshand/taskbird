@@ -1,6 +1,6 @@
-import ezup
-from ezup._backend.aws import Network, build_template
-from ezup._images import LINUX_ARM64, Image
+import taskbird
+from taskbird._backend.aws import Network, build_template
+from taskbird._images import LINUX_ARM64, Image
 
 
 def worker_statements(template, pool_id):
@@ -19,7 +19,7 @@ def sends_to(statements):
 
 
 def test_only_upstream_workers_can_queue_downstream_pools(pools):
-    etl, reports = ezup.Pool("etl"), ezup.Pool("reports")
+    etl, reports = taskbird.Pool("etl"), taskbird.Pool("reports")
 
     @etl.task()
     def ingest(): ...
@@ -28,7 +28,7 @@ def test_only_upstream_workers_can_queue_downstream_pools(pools):
     def report(): ...
 
     template = build_template(
-        "ezup-demo",
+        "taskbird-demo",
         "app",
         pools,
         Image("example@sha256:0", LINUX_ARM64),
