@@ -6,22 +6,6 @@ from taskbird._scheduler import enqueue
 from taskbird._worker import Worker
 
 
-@pytest.fixture
-def drain(backend, pools, all_runs):
-    """Run every pool's worker until no runs are left queued."""
-
-    def drain():
-        workers = [Worker(backend, pool, pools) for pool in pools]
-        for _ in range(100):
-            if all(run.status is not Status.QUEUED for run in all_runs()):
-                return
-            for worker in workers:
-                worker.poll(timeout=0)
-        raise AssertionError("runs are still queued after 100 rounds")
-
-    return drain
-
-
 def test_run_after_must_be_a_defined_task(pools):
     pool = taskbird.Pool("default")
 

@@ -2,8 +2,8 @@ import sys
 import traceback
 
 from taskbird import Pool, Status, TaskRun, _env
-from taskbird._attachments import collecting
 from taskbird._backend.abc import Backend, EnvStore
+from taskbird._context import RunContext, running
 from taskbird._logs import capture
 from taskbird._scheduler import downstream, enqueue
 
@@ -11,8 +11,8 @@ from taskbird._scheduler import downstream, enqueue
 class Worker:
     """Pulls runs off one pool's queue and executes them, one at a time.
 
-    `pools` is every pool in the project, so runs that succeed can queue their
-    `run_after` tasks wherever those live. With an `env` store, its variables
+    `pools` is every pool in the project, so tasks can queue runs wherever
+    their `run_after` tasks, or the tasks they `enqueue()`, live. With an `env` store, its variables
     are set in os.environ before each run.
     """
 
@@ -39,7 +39,7 @@ class Worker:
                     # variables that can't be loaded, fail the run with the reason in its log
                     if self.env is not None:
                         _env.apply(self.env.values())
-                    with collecting(run.run_id, self.run_store):
+                    with running(RunContext(run.run_id, self.backend, self.pools)):
                         self.pool.get_task(run.task).func()
                 except Exception:  # noqa: BLE001
                     error = traceback.format_exc()

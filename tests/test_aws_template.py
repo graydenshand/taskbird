@@ -20,14 +20,9 @@ def sends_to(statements):
     ]
 
 
-def test_only_upstream_workers_can_queue_downstream_pools(pools):
-    etl, reports = taskbird.Pool("etl"), taskbird.Pool("reports")
-
-    @etl.task()
-    def ingest(): ...
-
-    @reports.task(run_after=ingest)
-    def report(): ...
+def test_every_worker_can_queue_runs_in_every_pool(pools):
+    # For enqueue(), which can queue any task, not just run_after's
+    taskbird.Pool("etl"), taskbird.Pool("reports")
 
     template = build_template(
         "taskbird-demo",
@@ -38,8 +33,8 @@ def test_only_upstream_workers_can_queue_downstream_pools(pools):
         target="prod",
     )
 
-    assert sends_to(worker_statements(template, "Etl")) == ["ReportsQueue"]
-    assert sends_to(worker_statements(template, "Reports")) == []
+    assert sends_to(worker_statements(template, "Etl")) == ["EtlQueue", "ReportsQueue"]
+    assert sends_to(worker_statements(template, "Reports")) == ["EtlQueue", "ReportsQueue"]
 
 
 def build(pools, permissions=None):

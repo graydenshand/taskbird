@@ -52,7 +52,7 @@ from taskbird._attachments import Attachment
 from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from taskbird._runs import run_id_floor, utcnow
-from taskbird._scheduler import Scheduler, downstream
+from taskbird._scheduler import Scheduler
 from taskbird._source import source_fingerprint
 
 from .abc import (
@@ -758,15 +758,17 @@ def _scale_out_steps(max_workers: int) -> list[dict]:
     return steps
 
 
-def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
-    """What a worker needs to queue and wake runs in `targets`, for run_after."""
-    if not targets:
-        return []
+def _enqueue_statements(stack: str, pools: list[Pool]) -> list[dict]:
+    """What a worker needs to queue and wake runs in `pools`, for run_after and enqueue().
+
+    Every worker can queue runs in every pool: they only run tasks already
+    deployed, each with its own pool's permissions.
+    """
     return [
         {
             "Effect": "Allow",
             "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
-            "Resource": [{"Fn::GetAtt": [f"{logical_id(target.pool_name)}Queue", "Arn"]} for target in targets],
+            "Resource": [{"Fn::GetAtt": [f"{logical_id(pool.pool_name)}Queue", "Arn"]} for pool in pools],
         },
         {
             "Effect": "Allow",
@@ -779,10 +781,9 @@ def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
             "Action": ["ecs:DescribeServices", "ecs:UpdateService"],
             "Resource": [
                 _sub(
-                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}"
-                    f":service/{stack}/{target.pool_name}"
+                    f"arn:${{AWS::Partition}}:ecs:${{AWS::Region}}:${{AWS::AccountId}}:service/{stack}/{pool.pool_name}"
                 )
-                for target in targets
+                for pool in pools
             ],
         },
     ]
@@ -794,10 +795,10 @@ def _pool_resources(
     image: Image,
     network: Network,
     env: dict,
-    targets: list[Pool],
+    pools: list[Pool],
     permissions: Permissions,
 ) -> dict:
-    """A pool's queue, workers and scaling. `targets` are the pools its tasks trigger."""
+    """A pool's queue, workers and scaling. `pools` are every pool, which its tasks can queue runs in."""
     id_ = logical_id(pool.pool_name)
     queue = queue_name(stack, pool.pool_name)
     resources = {
@@ -859,7 +860,7 @@ def _pool_resources(
                                     "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*"
                                 ),
                             },
-                            *_trigger_statements(stack, targets),
+                            *_enqueue_statements(stack, pools),
                         ],
                     ),
                     # Kept apart from taskbird's own so an invalid statement is easy to trace
@@ -1014,8 +1015,8 @@ def build_template(
     """The CloudFormation template for a project.
 
     `permissions` maps pool names to what their workers may do. Without
-    `schedules`, the scheduler never runs, so tasks only run when queued by hand
-    or by run_after.
+    `schedules`, the scheduler never runs, so tasks only run when queued by hand,
+    by run_after or by enqueue().
     """
     if len(f"{stack}-scheduler") > 64:
         raise DeployError(
@@ -1145,10 +1146,8 @@ def build_template(
         },
     }
     for pool in pools:
-        triggered = {target.pool_name for task in pool.tasks for target, _ in downstream(pools, task)}
-        targets = [target for target in pools if target.pool_name in triggered]
         pool_permissions = (permissions or {}).get(pool.pool_name, Permissions())
-        resources |= _pool_resources(stack, pool, image, network, env, targets, pool_permissions)
+        resources |= _pool_resources(stack, pool, image, network, env, pools, pool_permissions)
     return {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"taskbird deployment of {stack}",

@@ -3,7 +3,9 @@ from datetime import UTC, datetime
 import pytest
 
 import taskbird
+from taskbird import Status
 from taskbird._backend.local import LocalBackend
+from taskbird._worker import Worker
 
 
 @pytest.fixture(autouse=True)
@@ -29,3 +31,19 @@ def all_runs(backend):
         return [backend.run_store.get(run_id) for run_id in ids]
 
     return all_runs
+
+
+@pytest.fixture
+def drain(backend, pools, all_runs):
+    """Run every pool's worker until no runs are left queued."""
+
+    def drain():
+        workers = [Worker(backend, pool, pools) for pool in pools]
+        for _ in range(100):
+            if all(run.status is not Status.QUEUED for run in all_runs()):
+                return
+            for worker in workers:
+                worker.poll(timeout=0)
+        raise AssertionError("runs are still queued after 100 rounds")
+
+    return drain

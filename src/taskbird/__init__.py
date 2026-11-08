@@ -27,6 +27,8 @@ def daily_report():
     build_report("report.pdf")
     # Kept with the run, to download from `taskbird ui`
     taskbird.attach("report.pdf")
+    # Queue another task, in this pool or any other
+    taskbird.enqueue(email_report)
 ```
 """
 
@@ -34,9 +36,10 @@ import re
 from datetime import timedelta
 
 from ._attachments import attach
+from ._enqueue import enqueue
 from ._runs import Status, TaskRun
 
-__all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun", "attach"]
+__all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
 
 
 class Task:

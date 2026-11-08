@@ -49,7 +49,7 @@ class TaskRun:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     error: str | None = None
-    triggered_by: str | None = None  # the upstream run, for runs queued by run_after
+    triggered_by: str | None = None  # the run that queued this one, by run_after or enqueue()
 
     @classmethod
     def new(cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None) -> TaskRun:

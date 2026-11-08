@@ -3,28 +3,22 @@
 `taskbird.attach()` uploads straight away, so a file attached before a task
 fails is kept, and can be downloaded while the run is still going.
 
-The worker sets the current run per thread, like log capture does, so several
-pools can run tasks in one process. Threads a task starts itself have no
-current run and can't attach.
+Files go to the run the current thread is executing (see _context), so
+threads a task starts itself can't attach.
 """
 
 import io
 import os
 import re
-import threading
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO
+from typing import BinaryIO
 
-if TYPE_CHECKING:
-    from taskbird._backend.abc import RunStore
+from taskbird._context import current
 
 NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9 ._()-]{0,199}")
 """Names end up in file paths, S3 keys and URLs: no slashes, and no leading '.' (so no '..')."""
-
-_local = threading.local()
 
 
 @dataclass(frozen=True)
@@ -44,16 +38,6 @@ def check_attachment_name(name: str) -> str:
     return name
 
 
-@contextmanager
-def collecting(run_id: str, store: RunStore):
-    """Within this, `attach()` on this thread attaches files to run `run_id`."""
-    _local.target = (run_id, store)
-    try:
-        yield
-    finally:
-        _local.target = None
-
-
 def attach(source: str | os.PathLike | bytes | BinaryIO, name: str | None = None) -> str:
     """Attach a file to the current run, and return the name it's stored under.
 
@@ -67,10 +51,10 @@ def attach(source: str | os.PathLike | bytes | BinaryIO, name: str | None = None
     taskbird.attach(df.to_csv(index=False).encode(), name="listings.csv")
     ```
     """
-    target = getattr(_local, "target", None)
-    if target is None:
+    context = current()
+    if context is None:
         raise RuntimeError("taskbird.attach() only works inside a task run by a taskbird worker.")
-    run_id, store = target
+    run_id, store = context.run_id, context.backend.run_store
     if isinstance(source, (bytes, bytearray, memoryview)):
         if name is None:
             raise ValueError("Pass a name when attaching bytes.")

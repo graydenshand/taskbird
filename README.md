@@ -42,7 +42,35 @@ partway through would leave half-finished state that no task owns. One task per
 unit of work keeps retries and run history simple.
 
 The exception is when steps need very different hardware. In that case, a small
-task on a cheap pool can enqueue the heavy work onto a bigger pool.
+task on a cheap pool can [enqueue](#queueing-tasks-from-code) the heavy work onto a bigger pool.
+
+## Queueing tasks from code
+
+`taskbird.enqueue()` queues a run of a task, in any pool, and returns it. It's
+for when the decision to run something is made at run time:
+
+```python
+small = taskbird.Pool("small")
+gpu = taskbird.Pool("gpu", cpu=4, memory=16)
+
+
+@gpu.task()
+def transcribe_new_videos(): ...
+
+
+@small.task(run_every=timedelta(minutes=10))
+def check_for_new_videos():
+    if new_videos():
+        taskbird.enqueue(transcribe_new_videos)
+```
+
+Inside a task, the run is queued straight away, so it runs even if the calling task fails
+afterwards. It records which run queued it. Outside a worker, in a script or notebook,
+`enqueue()` uses the same target as the CLI: `TASKBIRD_TARGET`, else `default_target`,
+else `local`.
+
+Prefer `run_after` when one task should always follow another: it's declared up front,
+so `taskbird tasks` shows it. The advice above about pipelines applies to `enqueue()` too.
 
 ## Attachments
 
@@ -139,7 +167,7 @@ region = "us-east-1"
 [tool.taskbird.targets.dev]
 backend = "aws"
 profile = "dev"             # optional: the AWS profile to use, instead of AWS_PROFILE
-schedules = false           # optional: run tasks only when queued, by hand or by run_after
+schedules = false           # optional: run tasks only when queued: by hand, run_after or enqueue()
 ```
 
 Every command acts on one target: `--target` (or `TASKBIRD_TARGET`), else `default_target`, else `local`.
