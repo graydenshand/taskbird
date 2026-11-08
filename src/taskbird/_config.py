@@ -1,11 +1,18 @@
 """Locating and importing the user's project."""
 
+import re
 import sys
 import tomllib
+from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 
 from taskbird import POOLS, Pool
+from taskbird._backend import BACKENDS
+
+LOCAL = "local"
+# Target names become part of deployment names, e.g. taskbird-<project>-<target>
+TARGET_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
 def find_project_root(start: Path) -> Path | None:
@@ -34,16 +41,84 @@ def project_name(root: Path) -> str:
     return name
 
 
-def resolve_name(root: Path | None, app: str | None) -> str | None:
-    """The project's name: an app passed explicitly, else the [project] name."""
-    if app is not None:
-        return app
+def resolve_name(root: Path | None) -> str | None:
+    """The [project] name, if there is one."""
     if root is None:
         return None
     try:
         return project_name(root)
     except OSError, ValueError:
         return None
+
+
+@dataclass(frozen=True)
+class Target:
+    """Somewhere the project runs: the built-in local one, or a deployment configured in pyproject.toml."""
+
+    name: str
+    backend: str
+    # The backend's own settings: [tool.taskbird.<backend>], overridden key by key by the target's table
+    settings: dict = field(default_factory=dict)
+
+    @property
+    def cloud(self) -> bool:
+        return self.backend != LOCAL
+
+
+LOCAL_TARGET = Target(LOCAL, LOCAL)
+
+
+def load_targets(root: Path | None) -> dict[str, Target]:
+    """Every target: the built-in `local`, then those under [tool.taskbird.targets].
+
+    ValueError if the configuration is invalid.
+    """
+    try:
+        config = taskbird_config(root) if root is not None else {}
+    except FileNotFoundError:
+        config = {}
+    tables = config.get("targets", {})
+    if not isinstance(tables, dict) or not all(isinstance(table, dict) for table in tables.values()):
+        raise ValueError("[tool.taskbird.targets] must hold one table per target, e.g. [tool.taskbird.targets.prod].")
+    targets = {LOCAL: LOCAL_TARGET}
+    for name, table in tables.items():
+        where = f"[tool.taskbird.targets.{name}]"
+        if name == LOCAL:
+            raise ValueError(f"{where}: `local` is built in and can't be configured.")
+        if not TARGET_NAME.fullmatch(name):
+            raise ValueError(f"{where}: target names may only contain lowercase letters, digits and '-'.")
+        backend = table.get("backend")
+        if backend == LOCAL:
+            raise ValueError(f"{where}: only the built-in `local` target uses the local backend.")
+        if backend not in BACKENDS:
+            choices = ", ".join(repr(b) for b in BACKENDS if b != LOCAL)
+            raise ValueError(f"{where} needs a `backend`: one of {choices}.")
+        shared = config.get(backend, {})
+        settings = {**shared, **{key: value for key, value in table.items() if key != "backend"}}
+        targets[name] = Target(name, backend, settings)
+    return targets
+
+
+def resolve_target(root: Path | None, name: str | None) -> tuple[Target, dict[str, Target]]:
+    """The target `name`, else [tool.taskbird] default_target, else `local`; and every target.
+
+    ValueError if it doesn't exist or the configuration is invalid.
+    """
+    targets = load_targets(root)
+    if name is None:
+        try:
+            config = taskbird_config(root) if root is not None else {}
+        except FileNotFoundError:
+            config = {}
+        name = config.get("default_target", LOCAL)
+        if name not in targets:
+            raise ValueError(f"default_target {name!r} isn't a target. Targets: {', '.join(targets)}.")
+    if name not in targets:
+        raise ValueError(
+            f"No target named {name!r}. Targets: {', '.join(targets)}."
+            " Configure others under [tool.taskbird.targets.<name>] in pyproject.toml."
+        )
+    return targets[name], targets
 
 
 def configured_app(root: Path | None) -> str | None:

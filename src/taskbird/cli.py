@@ -1,15 +1,23 @@
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
 import click
 
 from taskbird import Pool
-from taskbird._backend import BACKENDS, make_backend, make_env_store
+from taskbird._backend import make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, check_var_name
-from taskbird._config import configured_app, find_project_root, load_app, resolve_name
+from taskbird._config import (
+    LOCAL_TARGET,
+    Target,
+    configured_app,
+    find_project_root,
+    load_app,
+    resolve_name,
+    resolve_target,
+)
 from taskbird._images import ImageError
 from taskbird._scheduler import Scheduler, describe_schedule, find_task
 from taskbird._scheduler import enqueue as enqueue_run
@@ -20,24 +28,26 @@ from taskbird._worker import Worker
 class Project:
     root: Path
     app: str
-    # The --app when one is passed, else the [project] name; names the deployment
+    # The [project] name; names deployments
     name: str | None
     pools: list[Pool]
-    backend_name: str
+    target: Target = LOCAL_TARGET
+    # Every target, for the UI to switch between
+    targets: dict[str, Target] = field(default_factory=lambda: {LOCAL_TARGET.name: LOCAL_TARGET})
 
     @cached_property
     def backend(self) -> Backend:
         # Created on first use: deploying doesn't need one, and the aws backend
         # needs the deployment to exist
         try:
-            return make_backend(self.backend_name, self.root, self.name)
+            return make_backend(self.target, self.root, self.name)
         except BackendError as e:
             raise click.ClickException(str(e)) from e
 
     @cached_property
     def env(self) -> EnvStore:
         try:
-            return make_env_store(self.backend_name, self.root, self.name)
+            return make_env_store(self.target, self.root, self.name)
         except BackendError as e:
             raise click.ClickException(str(e)) from e
 
@@ -55,24 +65,28 @@ class Project:
     help="Module that defines your pools. Defaults to [tool.taskbird] app in pyproject.toml.",
 )
 @click.option(
-    "--backend",
-    envvar="TASKBIRD_BACKEND",
-    type=click.Choice(BACKENDS),
-    default="local",
-    show_default=True,
+    "--target",
+    "target_name",
+    envvar="TASKBIRD_TARGET",
+    help="Where to act: `local`, or a target under [tool.taskbird.targets] in pyproject.toml."
+    " Defaults to [tool.taskbird] default_target, else `local`.",
 )
 @click.pass_context
-def cli(ctx: click.Context, app: str | None, backend: str):
+def cli(ctx: click.Context, app: str | None, target_name: str | None):
     """taskbird CLI"""
     root = find_project_root(Path.cwd())
-    name = resolve_name(root, app)
+    name = resolve_name(root)
     app = app or configured_app(root)
     if app is None:
         raise click.UsageError(
             "No app configured. Set `app` under [tool.taskbird] in pyproject.toml, or pass --app / TASKBIRD_APP."
         )
+    try:
+        target, targets = resolve_target(root, target_name)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
     root = root or Path.cwd()
-    ctx.obj = Project(root=root, app=app, name=name, pools=load_app(app, root), backend_name=backend)
+    ctx.obj = Project(root=root, app=app, name=name, pools=load_app(app, root), target=target, targets=targets)
 
 
 @cli.command()
@@ -81,9 +95,9 @@ def cli(ctx: click.Context, app: str | None, backend: str):
 @click.pass_obj
 def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
     """Run a worker for every pool in this process, and optionally the scheduler."""
-    if with_scheduler and project.backend_name != "local":
+    if with_scheduler and project.target.cloud:
         # Deployments schedule on their own, and a second scheduler would queue runs twice
-        raise click.UsageError("--with-scheduler only works with the local backend.")
+        raise click.UsageError("--with-scheduler only works with the local target.")
     pools = [project.pool(name) for name in pool_names] if pool_names else project.pools
     loops = [Worker(project.backend, pool, project.pools, env=project.env).loop for pool in pools]
     if with_scheduler:
@@ -152,7 +166,7 @@ def env_list(project: Project):
     except BackendError as e:
         raise click.ClickException(str(e)) from e
     if not found:
-        click.echo(f"No environment variables set for {project.backend_name}.")
+        click.echo(f"No environment variables set for {project.target.name}.")
         return
     rows = [("NAME", "UPDATED", "VALUE")]
     for var in found:
@@ -198,7 +212,7 @@ def env_set(project: Project, name: str, value: str | None, plain: bool):
         project.env.put(name, value, secret=not plain)
     except BackendError as e:
         raise click.ClickException(str(e)) from e
-    click.echo(f"Set {name} ({'plain' if plain else 'secret'}) for {project.backend_name}.")
+    click.echo(f"Set {name} ({'plain' if plain else 'secret'}) for {project.target.name}.")
 
 
 @env.command("delete")
@@ -211,8 +225,8 @@ def env_delete(project: Project, name: str):
     except BackendError as e:
         raise click.ClickException(str(e)) from e
     if not deleted:
-        raise click.ClickException(f"No variable named {name!r} for {project.backend_name}.")
-    click.echo(f"Deleted {name} from {project.backend_name}.")
+        raise click.ClickException(f"No variable named {name!r} for {project.target.name}.")
+    click.echo(f"Deleted {name} from {project.target.name}.")
 
 
 @cli.command()
@@ -227,8 +241,13 @@ def ui(project: Project, port: int, no_browser: bool):
 
 
 def _require_cloud(project: Project, command: str):
-    if project.backend_name == "local":
-        raise click.UsageError(f"Choose a cloud backend, e.g. `taskbird --backend aws {command}`.")
+    if not project.target.cloud:
+        cloud = [name for name, target in project.targets.items() if target.cloud]
+        if cloud:
+            hint = f"e.g. `taskbird --target {cloud[0]} {command}`"
+        else:
+            hint = 'configure one in pyproject.toml, e.g. [tool.taskbird.targets.prod] with backend = "aws"'
+        raise click.UsageError(f"`{command}` needs a cloud target: {hint}.")
 
 
 @cli.command()
@@ -239,7 +258,7 @@ def deploy(project: Project):
     from taskbird._backend import aws
 
     try:
-        aws.deploy(project.root, project.name, project.app, project.pools)
+        aws.deploy(project.root, project.name, project.target, project.app, project.pools)
     except (ImageError, aws.DeployError) as e:
         raise click.ClickException(str(e)) from e
 
@@ -252,14 +271,15 @@ def destroy(project: Project, yes: bool):
     _require_cloud(project, "destroy")
     from taskbird._backend import aws
 
-    if not yes:
-        click.confirm(
-            "This deletes every resource in the deployment, including run history, images and environment variables."
-            " Continue?",
-            abort=True,
-        )
     try:
-        aws.destroy(project.name)
+        if not yes:
+            where = aws.describe_destination(project.name, project.target)
+            click.confirm(
+                f"This deletes every resource in {where}, including run history, images and environment variables."
+                " Continue?",
+                abort=True,
+            )
+        aws.destroy(project.name, project.target)
     except aws.DeployError as e:
         raise click.ClickException(str(e)) from e
 

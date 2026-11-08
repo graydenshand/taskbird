@@ -77,7 +77,8 @@ class Pool:
     - min_workers / max_workers: `min_workers=0` scales to zero when idle (cheap,
       cold starts); `min_workers>=1` stays warm (low latency)
     - idle_timeout: how long the queue must be empty before scaling down to `min_workers`
-    - policies: permissions granted to workers (on AWS, IAM managed policy ARNs)
+
+    Permissions are backend configuration, e.g. [tool.taskbird.aws] in pyproject.toml.
     """
 
     pool_name: str
@@ -92,7 +93,6 @@ class Pool:
         min_workers: int = 0,
         max_workers: int = 1,
         idle_timeout: timedelta = timedelta(minutes=5),
-        policies: list[str] = (),
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -106,7 +106,6 @@ class Pool:
         self.min_workers = min_workers
         self.max_workers = max_workers
         self.idle_timeout = idle_timeout
-        self.policies = list(policies)
         self.tasks = []
         POOLS.append(self)
 

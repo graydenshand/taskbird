@@ -8,8 +8,8 @@ The server is a small JSON API plus one static page. Finished runs never
 change, so it caches them: each refresh lists the window's run ids and only
 fetches records that are new or still queued / running.
 
-Every backend is available as an environment to switch between, whichever
-one `--backend` picked; API requests say which with `backend`.
+Every target is available as an environment to switch between, starting with
+the one `--target` picked; API requests say which with `target`.
 
 Environment variables can be listed, set and deleted, but the API never returns a secret's value.
 
@@ -34,13 +34,14 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment, check_attachment_name
-from taskbird._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend, make_env_store
+from taskbird._backend import deployment, make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
 from taskbird._runs import TERMINAL, utcnow
 from taskbird._scheduler import describe_schedule, enqueue, find_task
 from taskbird._source import source_fingerprint
 
 if TYPE_CHECKING:
+    from taskbird._config import Target
     from taskbird.cli import Project
 
 # Run ids are uuids; anything else is refused before it reaches a file path or S3 key
@@ -139,7 +140,7 @@ def _var_json(var: Var) -> dict:
 
 
 class Environments:
-    """A backend and run cache per backend name, created on first use.
+    """A backend and run cache per target, created on first use.
 
     Creating one can fail (e.g. nothing is deployed yet), so failures aren't
     cached: the next request tries again, and works once a deploy finishes.
@@ -151,21 +152,24 @@ class Environments:
         self._env_stores: dict[str, EnvStore] = {}
         self._lock = threading.Lock()
 
+    def target(self, name: str) -> Target:
+        if name not in self.project.targets:
+            raise LookupError(f"No target named {name!r}.")
+        return self.project.targets[name]
+
     def env_store(self, name: str) -> EnvStore:
-        """A backend's environment variables, which (unlike its runs) exist before anything is deployed."""
-        if name not in BACKENDS:
-            raise LookupError(f"No backend named {name!r}.")
+        """A target's environment variables, which (unlike its runs) exist before anything is deployed."""
+        target = self.target(name)
         with self._lock:
             if name not in self._env_stores:
-                self._env_stores[name] = make_env_store(name, self.project.root, self.project.name)
+                self._env_stores[name] = make_env_store(target, self.project.root, self.project.name)
             return self._env_stores[name]
 
     def runs(self, name: str) -> RunCache:
-        if name not in BACKENDS:
-            raise LookupError(f"No backend named {name!r}.")
+        target = self.target(name)
         with self._lock:
             if name not in self._caches:
-                backend = make_backend(name, self.project.root, self.project.name)
+                backend = make_backend(target, self.project.root, self.project.name)
                 self._caches[name] = RunCache(backend)
             return self._caches[name]
 
@@ -179,15 +183,13 @@ class App:
         self.info = {
             "name": project.name or project.root.name,
             "app": project.app,
-            "backend": project.backend_name,
-            "backends": [{"name": backend, "cloud": backend in CLOUD_BACKENDS} for backend in BACKENDS],
+            "target": project.target.name,
+            "targets": [{"name": target.name, "cloud": target.cloud} for target in project.targets.values()],
             "pools": [_pool_json(pool) for pool in project.pools],
         }
 
-    def deployment(self, backend: str) -> dict:
-        if backend not in BACKENDS:
-            raise LookupError(f"No backend named {backend!r}.")
-        found = deployment(backend, self.project.name)
+    def deployment(self, target: str) -> dict:
+        found = deployment(self.envs.target(target), self.project.name)
         if found is None:
             return {"cloud": False}
         local = source_fingerprint(self.project.root)
@@ -259,32 +261,32 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 return
             url = urlsplit(self.path)
             query = parse_qs(url.query)
-            backend = query.get("backend", [app.project.backend_name])[0]
+            target = query.get("target", [app.project.target.name])[0]
             try:
                 if url.path == "/":
                     self._send(HTTPStatus.OK, page, "text/html; charset=utf-8")
                 elif url.path == "/api/project":
                     self._json(HTTPStatus.OK, app.info)
                 elif match := LOG_PATH.fullmatch(url.path):
-                    text = app.envs.runs(backend).log(match["run_id"])
+                    text = app.envs.runs(target).log(match["run_id"])
                     if text is None:
                         self._json(HTTPStatus.NOT_FOUND, {"error": "No output saved for this run."})
                     else:
                         self._send(HTTPStatus.OK, text.encode(), "text/plain; charset=utf-8")
                 elif match := ATTACHMENTS_PATH.fullmatch(url.path):
-                    found = app.envs.runs(backend).attachments(match["run_id"])
+                    found = app.envs.runs(target).attachments(match["run_id"])
                     self._json(HTTPStatus.OK, {"attachments": [_attachment_json(a) for a in found]})
                 elif match := ATTACHMENT_PATH.fullmatch(url.path):
-                    self._download(app.envs.runs(backend).backend, match["run_id"], unquote(match["name"]))
+                    self._download(app.envs.runs(target).backend, match["run_id"], unquote(match["name"]))
                 elif url.path == "/api/deployment":
-                    self._json(HTTPStatus.OK, app.deployment(backend))
+                    self._json(HTTPStatus.OK, app.deployment(target))
                 elif url.path == "/api/vars":
-                    found = app.envs.env_store(backend).list()
+                    found = app.envs.env_store(target).list()
                     self._json(HTTPStatus.OK, {"vars": [_var_json(var) for var in found]})
                 elif url.path == "/api/runs":
                     hours = float(query.get("hours", [DEFAULT_HOURS])[0])
                     limit = min(int(query.get("limit", [DEFAULT_LIMIT])[0]), MAX_LIMIT)
-                    runs = app.envs.runs(backend).recent(hours, limit)
+                    runs = app.envs.runs(target).recent(hours, limit)
                     self._json(HTTPStatus.OK, {"runs": [_run_json(run) for run in runs]})
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
@@ -333,7 +335,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
             def enqueue_task():
                 request = body()
                 pool, task = find_task(app.project.pools, request["task"])
-                env = app.envs.runs(request.get("backend", app.project.backend_name))
+                env = app.envs.runs(request.get("target", app.project.target.name))
                 self._json(HTTPStatus.CREATED, _run_json(enqueue(env.backend, pool, task.name)))
 
             def set_var():
@@ -341,7 +343,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 name, value, secret = check_var_name(request["name"]), request["value"], request.get("secret", True)
                 if not isinstance(value, str) or not value or not isinstance(secret, bool):
                     raise ValueError
-                app.envs.env_store(request.get("backend", app.project.backend_name)).put(name, value, secret)
+                app.envs.env_store(request.get("target", app.project.target.name)).put(name, value, secret)
                 self._json(HTTPStatus.CREATED, {"name": name})
 
             if path == "/api/enqueue":
@@ -359,7 +361,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
             if not self._trusted():
                 return
             url = urlsplit(self.path)
-            backend = parse_qs(url.query).get("backend", [app.project.backend_name])[0]
+            target = parse_qs(url.query).get("target", [app.project.target.name])[0]
             match = VAR_PATH.fullmatch(url.path)
             if not match:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
@@ -367,7 +369,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
 
             def delete_var():
                 name = check_var_name(match["name"])
-                if not app.envs.env_store(backend).delete(name):
+                if not app.envs.env_store(target).delete(name):
                     raise LookupError(f"No variable named {name!r}.")
                 self._json(HTTPStatus.OK, {"name": name})
 
@@ -382,7 +384,7 @@ def serve(project: Project, port: int, open_browser: bool = True):
     # Loopback only: the UI acts with the user's own credentials
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, allowed))
     url = f"http://localhost:{port}"
-    print(f"taskbird ui for {app.info['name']} ({project.backend_name}) at {url}  (Ctrl+C to stop)")
+    print(f"taskbird ui for {app.info['name']} ({project.target.name}) at {url}  (Ctrl+C to stop)")
     if open_browser:
         threading.Timer(0.3, webbrowser.open, [url]).start()
     try:

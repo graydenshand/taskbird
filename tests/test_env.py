@@ -182,7 +182,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(sys, "modules", dict(sys.modules))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("TASKBIRD_BACKEND", raising=False)
+    monkeypatch.delenv("TASKBIRD_TARGET", raising=False)
     monkeypatch.delenv("TASKBIRD_APP", raising=False)
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.taskbird]\napp = "demo_app"\n')
     (tmp_path / "demo_app.py").write_text(APP)
@@ -239,6 +239,7 @@ def test_workers_may_read_only_their_projects_variables(pools):
         pools,
         Image("example@sha256:0", LINUX_ARM64),
         Network("vpc-0", ["subnet-0"], assign_public_ip=True),
+        target="prod",
     )
 
     ssm = [s for s in worker_statements(template, "Etl") if str(s["Action"]).startswith("ssm:")]

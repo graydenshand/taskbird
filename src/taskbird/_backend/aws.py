@@ -1,4 +1,4 @@
-"""AWS deployment: one CloudFormation stack per project.
+"""AWS deployment: one CloudFormation stack per project and target.
 
 - S3 bucket: run records (runs/<run_id>.json), their output
   (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>) and
@@ -10,7 +10,7 @@
   for SQS metrics to trigger scale-out can take minutes.
 
 Every container runs the project image with taskbird's own CLI and TASKBIRD_APP,
-TASKBIRD_BACKEND=aws, TASKBIRD_STACK and TASKBIRD_BUCKET set:
+TASKBIRD_TARGET, TASKBIRD_STACK and TASKBIRD_BUCKET set:
 
 - Worker (fargate service per pool): `python -m taskbird start --pool <name>`
 - Scheduler (lambda): `python -m taskbird lambda-scheduler`, one `Scheduler.tick` per invocation
@@ -19,6 +19,12 @@ The ECR repository lives outside the stack, because the image has to be
 pushed before the stack can reference it. So do environment variables (SSM
 parameters under /<stack>/), so they can be set before the first deploy;
 `taskbird destroy` deletes both.
+
+A target's settings say where its stack goes: `profile`, `region` and
+`account` (a guard against deploying with the wrong credentials) pick the AWS
+session, and `stack` overrides the stack's name, taskbird-<project>-<target>.
+Inside a deployed container none of these apply: the container's own role and
+region are the deployment's.
 """
 
 import base64
@@ -32,7 +38,7 @@ import threading
 import time
 import traceback
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -43,7 +49,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
-from taskbird._config import taskbird_config
+from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from taskbird._runs import run_id_floor, utcnow
 from taskbird._scheduler import Scheduler, downstream
@@ -264,13 +270,14 @@ class SSMEnvStore(EnvStore):
 class AWSBackend(Backend):
     """SQS queue per pool, run records in S3."""
 
-    def __init__(self, stack: str, bucket: str):
+    def __init__(self, stack: str, bucket: str, session: boto3.Session | None = None):
         self.stack = stack
         self.bucket = bucket
-        self.s3 = boto3.client("s3")
-        self.sqs = boto3.client("sqs")
-        self.ecs = boto3.client("ecs")
-        self.cloudwatch = boto3.client("cloudwatch")
+        session = session or boto3.Session()
+        self.s3 = session.client("s3")
+        self.sqs = session.client("sqs")
+        self.ecs = session.client("ecs")
+        self.cloudwatch = session.client("cloudwatch")
         self._run_store = S3RunStore(self.s3, bucket)
         self._queues: dict[str, SQSQueue] = {}
 
@@ -280,22 +287,28 @@ class AWSBackend(Backend):
         return cls(os.environ["TASKBIRD_STACK"], os.environ["TASKBIRD_BUCKET"])
 
     @classmethod
-    def from_stack(cls, project: str | None) -> AWSBackend:
-        """The backend for a project's deployment, looked up from outside it."""
-        stack = stack_name(project)
+    def for_target(cls, project: str | None, target: Target) -> AWSBackend:
+        """The backend of a project's deployment to `target`: the container's own inside it, else looked up."""
+        # Deployed containers are told their stack
+        if "TASKBIRD_STACK" in os.environ:
+            return cls.from_env()
+        stack = target_stack(project, target)
         with _aws_errors():
+            session = target_session(target)
             try:
-                outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)
+                outputs = session.client("cloudformation").describe_stacks(StackName=stack)
             except ClientError as e:
                 if "does not exist" in str(e):
-                    raise DeployError(f"{stack} isn't deployed. Run `taskbird --backend aws deploy` first.") from None
+                    raise DeployError(
+                        f"{stack} isn't deployed. Run `taskbird --target {target.name} deploy` first."
+                    ) from None
                 raise
         bucket = next(
             output["OutputValue"]
             for output in outputs["Stacks"][0].get("Outputs", [])
             if output["OutputKey"] == "Bucket"
         )
-        return cls(stack, bucket)
+        return cls(stack, bucket, session)
 
     def queue(self, pool_name: str) -> Queue:
         # Cached: a warm Lambda serves many ticks from one process
@@ -306,9 +319,7 @@ class AWSBackend(Backend):
                 # SQS reports either code, depending on the protocol botocore speaks
                 if e.response["Error"]["Code"] not in MISSING_QUEUE_CODES:
                     raise
-                raise DeployError(
-                    f"Pool {pool_name!r} isn't deployed. Run `taskbird --backend aws deploy` first."
-                ) from None
+                raise DeployError(f"Pool {pool_name!r} isn't deployed yet. Deploy again to add it.") from None
             self._queues[pool_name] = SQSQueue(self.sqs, url["QueueUrl"])
         return self._queues[pool_name]
 
@@ -450,11 +461,76 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
 # Deployment
 
 
+# Every setting an aws target takes; anything else is most likely a typo
+SETTINGS = {
+    "profile": str,
+    "region": str,
+    "account": str,
+    "stack": str,
+    "schedules": bool,
+    "subnets": list,
+    "assign_public_ip": bool,
+    "policies": list,
+    "statements": list,
+    "pools": dict,
+}
+
+
+def check_settings(target: Target):
+    """DeployError if the target's settings have unknown keys or values of the wrong type."""
+    where = f"[tool.taskbird.targets.{target.name}]"
+    unknown = sorted(set(target.settings) - set(SETTINGS))
+    if unknown:
+        raise DeployError(f"Unknown settings for target {target.name!r}: {', '.join(unknown)}. See {where}.")
+    for key, kind in SETTINGS.items():
+        if key in target.settings and not isinstance(target.settings[key], kind):
+            hint = " (quote it: account IDs can start with 0)" if key == "account" else ""
+            raise DeployError(f"`{key}` for target {target.name!r} must be a {kind.__name__}{hint}.")
+
+
+def target_session(target: Target) -> boto3.Session:
+    """A session for the target's profile and region, checked against its account if it names one."""
+    check_settings(target)
+    session = boto3.Session(profile_name=target.settings.get("profile"), region_name=target.settings.get("region"))
+    expected = target.settings.get("account")
+    if expected is not None:
+        actual = session.client("sts").get_caller_identity()["Account"]
+        if actual != expected:
+            raise DeployError(
+                f"Target {target.name!r} is in account {expected}, but your AWS credentials are for {actual}."
+                " Check AWS_PROFILE, or set `profile` for the target."
+            )
+    return session
+
+
 def stack_name(project: str | None) -> str:
-    """The CloudFormation stack (and ECR repository) name for a project."""
+    """The CloudFormation stack (and ECR repository) name for a project, before the target's suffix."""
     if project is None:
-        raise DeployError("Deploying needs a project name: pass --app, or set a [project] name in pyproject.toml.")
+        raise DeployError("Deploying needs a project name: set a [project] name in pyproject.toml.")
     return "taskbird-" + re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")
+
+
+def target_stack(project: str | None, target: Target) -> str:
+    """The stack a project deploys to for `target`: its `stack` setting, else taskbird-<project>-<target>."""
+    return target.settings.get("stack") or f"{stack_name(project)}-{target.name}"
+
+
+def describe_destination(project: str | None, target: Target) -> str:
+    """Where `target` deploys, e.g. 'taskbird-demo-prod in account 111122223333, us-east-1'."""
+    stack = target_stack(project, target)
+    with _aws_errors():
+        session = target_session(target)
+        account = session.client("sts").get_caller_identity()["Account"]
+    return f"{stack} in account {account}, {session.region_name}"
+
+
+def env_store(project: str | None, target: Target) -> SSMEnvStore:
+    """The target's environment variables: the container's own deployment's inside it."""
+    if "TASKBIRD_STACK" in os.environ:
+        return SSMEnvStore(boto3.client("ssm"), os.environ["TASKBIRD_STACK"])
+    stack = target_stack(project, target)
+    with _aws_errors():
+        return SSMEnvStore(target_session(target).client("ssm"), stack)
 
 
 def env_path(stack: str) -> str:
@@ -551,6 +627,46 @@ def find_network(ec2, config: dict) -> Network:
             raise DeployError("The subnets under [tool.taskbird.aws] must all be in one VPC.")
         vpc_id = vpc_ids.pop()
     return Network(vpc_id, subnets, config.get("assign_public_ip", True))
+
+
+@dataclass(frozen=True)
+class Permissions:
+    """What a pool's workers may do beyond running taskbird: managed policy ARNs and inline IAM statements."""
+
+    policies: list[str] = field(default_factory=list)
+    statements: list[dict] = field(default_factory=list)
+
+
+def _permissions_entry(config: dict, where: str) -> Permissions:
+    policies = config.get("policies", [])
+    if not isinstance(policies, list) or not all(isinstance(arn, str) for arn in policies):
+        raise DeployError(f"`policies` under {where} must be a list of IAM policy ARNs.")
+    statements = config.get("statements", [])
+    if not isinstance(statements, list) or not all(isinstance(s, dict) for s in statements):
+        raise DeployError(f"`statements` under {where} must be a list of IAM policy statements.")
+    return Permissions(policies, statements)
+
+
+def find_permissions(config: dict, pools: list[Pool]) -> dict[str, Permissions]:
+    """Each pool's permissions: those under [tool.taskbird.aws], plus its own under [tool.taskbird.aws.pools.<name>]."""
+    shared = _permissions_entry(config, "[tool.taskbird.aws]")
+    pool_configs = config.get("pools", {})
+    if not isinstance(pool_configs, dict) or not all(isinstance(c, dict) for c in pool_configs.values()):
+        raise DeployError("[tool.taskbird.aws.pools] must hold one table per pool, e.g. [tool.taskbird.aws.pools.etl].")
+    names = {pool.pool_name for pool in pools}
+    unknown = sorted(set(pool_configs) - names)
+    if unknown:
+        # Most likely a typo, which would otherwise grant nothing without a word
+        raise DeployError(f"[tool.taskbird.aws.pools] names pools the app doesn't define: {', '.join(unknown)}.")
+    permissions = {}
+    for name in (pool.pool_name for pool in pools):
+        own = _permissions_entry(pool_configs.get(name, {}), f"[tool.taskbird.aws.pools.{name}]")
+        permissions[name] = Permissions(
+            # IAM rejects a policy attached twice
+            list(dict.fromkeys(shared.policies + own.policies)),
+            shared.statements + own.statements,
+        )
+    return permissions
 
 
 def logical_id(pool_name: str) -> str:
@@ -672,7 +788,15 @@ def _trigger_statements(stack: str, targets: list[Pool]) -> list[dict]:
     ]
 
 
-def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env: dict, targets: list[Pool]) -> dict:
+def _pool_resources(
+    stack: str,
+    pool: Pool,
+    image: Image,
+    network: Network,
+    env: dict,
+    targets: list[Pool],
+    permissions: Permissions,
+) -> dict:
     """A pool's queue, workers and scaling. `targets` are the pools its tasks trigger."""
     id_ = logical_id(pool.pool_name)
     queue = queue_name(stack, pool.pool_name)
@@ -700,7 +824,7 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
             "Type": "AWS::IAM::Role",
             "Properties": {
                 "AssumeRolePolicyDocument": _assume_role("ecs-tasks.amazonaws.com"),
-                **({"ManagedPolicyArns": pool.policies} if pool.policies else {}),
+                **({"ManagedPolicyArns": permissions.policies} if permissions.policies else {}),
                 "Policies": [
                     _policy(
                         "taskbird-worker",
@@ -737,7 +861,9 @@ def _pool_resources(stack: str, pool: Pool, image: Image, network: Network, env:
                             },
                             *_trigger_statements(stack, targets),
                         ],
-                    )
+                    ),
+                    # Kept apart from taskbird's own so an invalid statement is easy to trace
+                    *([_policy("taskbird-user", permissions.statements)] if permissions.statements else []),
                 ],
             },
         },
@@ -880,10 +1006,21 @@ def build_template(
     image: Image,
     network: Network,
     source: str | None = None,
+    permissions: dict[str, Permissions] | None = None,
+    *,
+    target: str,
+    schedules: bool = True,
 ) -> dict:
-    """The CloudFormation template for a project."""
+    """The CloudFormation template for a project.
+
+    `permissions` maps pool names to what their workers may do. Without
+    `schedules`, the scheduler never runs, so tasks only run when queued by hand
+    or by run_after.
+    """
     if len(f"{stack}-scheduler") > 64:
-        raise DeployError(f"Project name is too long; {stack!r} must be at most 54 characters.")
+        raise DeployError(
+            f"The stack name {stack!r} is too long: at most 54 characters. Set a shorter `stack` for the target."
+        )
     ids = [logical_id(pool.pool_name) for pool in pools]
     if len(set(ids)) != len(ids):
         raise DeployError("Pool names must stay distinct ignoring '-' and '_'.")
@@ -893,7 +1030,7 @@ def build_template(
 
     env = {
         "TASKBIRD_APP": app,
-        "TASKBIRD_BACKEND": "aws",
+        "TASKBIRD_TARGET": target,
         "TASKBIRD_STACK": stack,
         "TASKBIRD_BUCKET": {"Ref": "Bucket"},
         "PYTHONUNBUFFERED": "1",
@@ -993,7 +1130,7 @@ def build_template(
             "Type": "AWS::Events::Rule",
             "Properties": {
                 "ScheduleExpression": "rate(1 minute)",
-                "State": "ENABLED",
+                "State": "ENABLED" if schedules else "DISABLED",
                 "Targets": [{"Id": "scheduler", "Arn": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}],
             },
         },
@@ -1010,7 +1147,8 @@ def build_template(
     for pool in pools:
         triggered = {target.pool_name for task in pool.tasks for target, _ in downstream(pools, task)}
         targets = [target for target in pools if target.pool_name in triggered]
-        resources |= _pool_resources(stack, pool, image, network, env, targets)
+        pool_permissions = (permissions or {}).get(pool.pool_name, Permissions())
+        resources |= _pool_resources(stack, pool, image, network, env, targets, pool_permissions)
     return {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"taskbird deployment of {stack}",
@@ -1131,26 +1269,40 @@ def _aws_errors():
         raise DeployError(str(e)) from e
 
 
-def deploy(root: Path, project: str | None, app: str, pools: list[Pool]):
-    """Build and push the project image, then create or update the project's stack."""
+def deploy(root: Path, project: str | None, target: Target, app: str, pools: list[Pool]):
+    """Build and push the project image, then create or update the target's stack."""
     if not pools:
         raise DeployError(f"App {app!r} defines no pools.")
+    config = target.settings
+    check_settings(target)
+    permissions = find_permissions(config, pools)  # before the slow image build
+    stack = target_stack(project, target)
     with _aws_errors():
-        session = boto3.Session()
-        stack = stack_name(project)
+        session = target_session(target)
+        print(f"Deploying target {target.name!r} to {describe_destination(project, target)}.")
         image = push_image(session.client("ecr"), root, stack)
-        network = find_network(session.client("ec2"), taskbird_config(root).get("aws", {}))
-        template = build_template(stack, app, pools, image, network, source_fingerprint(root))
+        network = find_network(session.client("ec2"), config)
+        template = build_template(
+            stack,
+            app,
+            pools,
+            image,
+            network,
+            source_fingerprint(root),
+            permissions,
+            target=target.name,
+            schedules=config.get("schedules", True),
+        )
         apply_stack(session, stack, template)
     print(f"Deployed {stack} ({image.uri}).")
 
 
-def deployment(project: str | None) -> Deployment:
-    """The project's stack as CloudFormation reports it."""
-    stack = stack_name(project)
+def deployment(project: str | None, target: Target) -> Deployment:
+    """The target's stack as CloudFormation reports it."""
+    stack = target_stack(project, target)
     with _aws_errors():
         try:
-            info = boto3.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
+            info = target_session(target).client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
         except ClientError as e:
             if "does not exist" in str(e):
                 return Deployment(name=stack, deployed=False)
@@ -1170,12 +1322,12 @@ def deployment(project: str | None) -> Deployment:
     )
 
 
-def destroy(project: str | None):
-    """Delete the project's stack, its run history bucket, its image repository and its environment variables."""
+def destroy(project: str | None, target: Target):
+    """Delete the target's stack, its run history bucket, its image repository and its environment variables."""
+    stack = target_stack(project, target)
     with _aws_errors():
-        session = boto3.Session()
+        session = target_session(target)
         cfn = session.client("cloudformation")
-        stack = stack_name(project)
         if _stack_status(cfn, stack) is not None:
             print(f"Deleting stack {stack}...")
             _delete_stack(session, stack)

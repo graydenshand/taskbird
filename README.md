@@ -94,7 +94,7 @@ taskbird env set SSH_KEY < id_ed25519                # ... or reads it from stdi
 taskbird env set --plain LOG_LEVEL debug             # not a secret: the value can be an argument
 taskbird env list                                    # names, plain values, update times
 taskbird env delete CRM_API_KEY
-taskbird --backend aws env set CRM_API_KEY           # the deployment's variables
+taskbird --target prod env set CRM_API_KEY           # a deployment's variables
 ```
 
 `taskbird ui` can also list, set and delete them.
@@ -103,9 +103,9 @@ Names are letters, digits and `_`, not starting with a digit. Names starting
 with `TASKBIRD_` or `AWS_` are reserved: taskbird and the AWS SDK configure workers
 with them.
 
-Each backend has its own variables. Locally they're stored unencrypted in
+Each [target](#targets) has its own variables. Locally they're stored unencrypted in
 `.taskbird/env.json` (owner-only, git-ignored), like a `.env` file. On AWS
-they're SSM Parameter Store parameters under `/taskbird-<project name>/`: secrets
+they're SSM Parameter Store parameters under `/<stack name>/`: secrets
 as SecureStrings, the rest as Strings. Standard parameters are free. Workers
 can read them, and the scheduler can't. They can be set before the first
 deploy, and `taskbird destroy` deletes them.
@@ -114,24 +114,56 @@ deploy, and `taskbird destroy` deletes them.
 
 ```sh
 taskbird tasks               # list every task, as <pool>.<task>, and what triggers it
-taskbird ui                  # browse run history for the local backend
-taskbird --backend aws ui    # ... or a deployment, using your own AWS credentials
+taskbird ui                  # browse run history for the local target
+taskbird --target prod ui    # ... or a deployment, using your own AWS credentials
 ```
 
 Serves a page on localhost that lists recent runs, shows their errors, and can
-queue a task outside its schedule. Nothing extra is deployed for it.
+queue a task outside its schedule, and switch between targets. Nothing extra is deployed for it.
+
+## Targets
+
+A target is somewhere the project runs. `local` is built in: workers on your machine, with run history under
+`.taskbird/`. Deployments are targets you name in `pyproject.toml`, such as `prod` and `dev`:
+
+```toml
+[tool.taskbird]
+app = "myproject.tasks"
+default_target = "prod"     # optional; otherwise `local`
+
+[tool.taskbird.targets.prod]
+backend = "aws"
+account = "111122223333"    # optional: refuse to act if your credentials are for another account
+region = "us-east-1"
+
+[tool.taskbird.targets.dev]
+backend = "aws"
+profile = "dev"             # optional: the AWS profile to use, instead of AWS_PROFILE
+schedules = false           # optional: run tasks only when queued, by hand or by run_after
+```
+
+Every command acts on one target: `--target` (or `TASKBIRD_TARGET`), else `default_target`, else `local`.
+With a single deployment, set `default_target` and skip the option.
+
+Each target is a separate deployment with its own run history and environment variables, named
+`taskbird-<project name>-<target>`, so targets can share an AWS account and region. Set `stack` on a target to
+choose the name yourself; renaming a target or changing `stack` deploys a new stack and leaves the old one running
+until you `destroy` it under its old name.
+
+Settings under `[tool.taskbird.aws]` apply to every AWS target, and a target's own settings replace them key by
+key. For example, a target that sets `policies` uses only its own list, not the shared one.
 
 ## Deploying to AWS
 
 ```sh
-taskbird --backend aws deploy                 # build + push the image, create/update the stack
-taskbird --backend aws destroy                # delete everything, including run history and environment variables
-taskbird --backend aws enqueue default.hello  # queue a run of `default.hello`, outside its schedule
+taskbird --target prod deploy                 # build + push the image, create/update the stack
+taskbird --target prod destroy                # delete everything, including run history and environment variables
+taskbird --target prod enqueue default.hello  # queue a run of `default.hello`, outside its schedule
 ```
 
-Uses your normal AWS credentials and region (`AWS_PROFILE`, `AWS_REGION`, ...)
-and needs Docker. Each project becomes one CloudFormation stack, `taskbird-<project name>`:
-an S3 bucket for run history, an SQS queue and Fargate service per pool, and a
+Uses your normal AWS credentials and region (`AWS_PROFILE`, `AWS_REGION`, ...), unless the target sets `profile`
+or `region`, and needs Docker. `deploy` and `destroy` say which stack, account and region they act on. Each target
+becomes one CloudFormation stack: an S3 bucket for run history, an SQS queue and Fargate service per pool, and a
 Lambda scheduler that EventBridge invokes every minute.
 
 Pools set their size and scaling:
@@ -144,15 +176,33 @@ pool = taskbird.Pool(
     min_workers=0,
     max_workers=10,
     idle_timeout=timedelta(minutes=10),
-    policies=["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"],
 )
 ```
 
-Workers run in the default VPC's public subnets (outbound only, no NAT gateway).
-To use other subnets:
+Each pool's workers run with their own IAM role, which can already do what taskbird needs. Grant access to your
+other AWS resources in `pyproject.toml`, with managed policy ARNs, inline statements, or both. Permissions under
+`[tool.taskbird.aws]` (or a target's table) apply to every pool; a pool's own table adds to them:
 
 ```toml
 [tool.taskbird.aws]
+policies = ["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"]
+
+[tool.taskbird.aws.pools.reports]
+statements = [
+  { Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::acme-reports/*" },
+]
+```
+
+Here every pool can read from S3, and only `reports` can write reports. Use roles for AWS access rather than storing
+access keys with `taskbird env set`. All pools read the same environment variables, so don't count on pools to keep
+secrets apart.
+
+Workers run in the default VPC's public subnets (outbound only, no NAT gateway).
+To use other subnets, e.g. for one target:
+
+```toml
+[tool.taskbird.targets.prod]
+backend = "aws"
 subnets = ["subnet-0123...", "subnet-4567..."]
 assign_public_ip = false  # private subnets need a NAT gateway or VPC endpoints
 ```

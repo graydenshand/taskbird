@@ -111,7 +111,7 @@ def test_bad_names(name):
 @pytest.fixture
 def ui(tmp_path, pools):
     """A running UI server for a local project in tmp_path, and a function to GET from it."""
-    project = Project(root=tmp_path, app="app", name=None, pools=pools, backend_name="local")
+    project = Project(root=tmp_path, app="app", name=None, pools=pools)
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(project), set()))
     port = server.server_address[1]
     server.RequestHandlerClass = make_handler(App(project), {f"127.0.0.1:{port}"})

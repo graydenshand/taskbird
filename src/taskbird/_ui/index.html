@@ -135,7 +135,7 @@ const TERMINAL = new Set(["succeeded", "failed"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
 // files: run id -> { attachments, final }
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
-// env: the backend shown; deployment: its /api/deployment answer (cloud backends only)
+// env: the target shown; deployment: its /api/deployment answer (cloud targets only)
 // vars: the env's environment variables (secret values never leave the server), null until loaded
 const state = {
   project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
@@ -143,7 +143,7 @@ const state = {
 };
 const DEPLOY_POLL_MS = 30000;
 const DEPLOY_POLL_BUSY_MS = 5000;  // while a deploy is in progress
-const withEnv = (path) => `${path}${path.includes("?") ? "&" : "?"}backend=${encodeURIComponent(state.env)}`;
+const withEnv = (path) => `${path}${path.includes("?") ? "&" : "?"}target=${encodeURIComponent(state.env)}`;
 // Cloud environments with nothing deployed have no runs to show or queues to use
 // (or that can't be reached right now)
 const notDeployed = () => state.deployment?.cloud && !state.deployment.deployed;
@@ -314,7 +314,7 @@ async function saveVar(form) {
     await api("/api/vars", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, value: form.elements.value.value, secret: form.elements.secret.checked, backend: state.env }),
+      body: JSON.stringify({ name, value: form.elements.value.value, secret: form.elements.secret.checked, target: state.env }),
     });
     setStatus(`Set ${name} for ${state.env}`);
     await loadVars();
@@ -489,7 +489,7 @@ function renderDeployment() {
   box.hidden = !d?.cloud;
   if (!d?.cloud) return;
   const sep = () => el("span", { class: "sep" }, "|");
-  const cmd = el("code", {}, `taskbird --backend ${state.env} deploy`);
+  const cmd = el("code", {}, `taskbird --target ${state.env} deploy`);
   if (d.error) {
     fill(box, 
       el("span", { class: "dot failed" }),
@@ -582,7 +582,7 @@ async function runNow(pool, task, button) {
     await api("/api/enqueue", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ task: taskKey(pool, task), backend: state.env }),
+      body: JSON.stringify({ task: taskKey(pool, task), target: state.env }),
     });
     await refresh();
   } catch (e) {
@@ -597,12 +597,12 @@ async function main() {
   document.title = `${state.project.app} · taskbird`;
   $("project").textContent = state.project.app;
   $("project").title = `Project ${state.project.name}`;
-  const names = state.project.backends.map((b) => b.name);
+  const names = state.project.targets.map((t) => t.name);
   $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   $("env").addEventListener("change", (e) => switchEnv(e.target.value));
   $("window").addEventListener("change", refresh);
   const requested = new URL(location).searchParams.get("env");
-  await switchEnv(names.includes(requested) ? requested : state.project.backend);
+  await switchEnv(names.includes(requested) ? requested : state.project.target);
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
 }
 

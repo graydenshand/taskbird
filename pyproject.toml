@@ -1,7 +1,7 @@
 [project]
 name = "taskbird"
 version = "0.1.0"
-description = "Add your description here"
+description = "Lightweight python orchestration"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
