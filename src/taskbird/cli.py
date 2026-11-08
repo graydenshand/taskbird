@@ -74,7 +74,10 @@ class Project:
 @click.pass_context
 def cli(ctx: click.Context, app: str | None, target_name: str | None):
     """taskbird CLI"""
-    root = find_project_root(Path.cwd())
+    try:
+        root = find_project_root(Path.cwd())
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
     name = resolve_name(root)
     app = app or configured_app(root)
     if app is None:

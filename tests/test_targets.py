@@ -5,7 +5,7 @@ from click.testing import CliRunner
 
 import taskbird
 from taskbird._backend.aws import DeployError, Network, build_template, check_settings, target_stack
-from taskbird._config import LOCAL_TARGET, Target, load_targets, resolve_target
+from taskbird._config import LOCAL_TARGET, Target, find_project_root, load_targets, resolve_target
 from taskbird._images import LINUX_ARM64, Image
 from taskbird.cli import cli
 
@@ -172,3 +172,47 @@ def test_env_commands_use_the_local_target_by_default(cli_project):
 
     assert result.exit_code == 0, result.output
     assert result.output == "Set LOG_LEVEL (plain) for local.\n"
+
+
+def test_project_root_skips_pyprojects_without_taskbird_config(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "unrelated"\n')
+    script_dir = tmp_path / "scripts"
+    script_dir.mkdir()
+
+    assert find_project_root(script_dir) is None
+
+
+def test_project_root_is_the_nearest_with_taskbird_config(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "outer"\n\n[tool.taskbird]\napp = "outer"\n')
+    inner = tmp_path / "inner"
+    (inner / "src").mkdir(parents=True)
+    (inner / "pyproject.toml").write_text('[project]\nname = "inner"\n\n[tool.taskbird]\napp = "inner"\n')
+
+    assert find_project_root(inner / "src") == inner
+
+
+def test_script_inside_an_unrelated_project_runs_from_its_own_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "modules", dict(sys.modules))
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "unrelated"\n')
+    script_dir = tmp_path / "example"
+    script_dir.mkdir()
+    (script_dir / "example.py").write_text(
+        'import taskbird\n\npool = taskbird.Pool("default")\n\n\n@pool.task()\ndef hello(): ...\n'
+    )
+    monkeypatch.chdir(script_dir)
+
+    result = CliRunner().invoke(cli, ["--app", "example", "tasks"])
+
+    assert result.exit_code == 0, result.output
+    assert "default.hello" in result.output
+
+
+def test_unparseable_pyproject_is_a_usage_error(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text("[tool.taskbird\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["--app", "demo_app", "tasks"])
+
+    assert result.exit_code == 2
+    assert "Can't parse" in result.output

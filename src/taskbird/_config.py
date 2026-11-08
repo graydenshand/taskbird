@@ -16,16 +16,24 @@ TARGET_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
 def find_project_root(start: Path) -> Path | None:
-    """The nearest directory at or above `start` containing a pyproject.toml."""
+    """The nearest directory at or above `start` whose pyproject.toml has a [tool.taskbird] table.
+
+    Other pyproject.toml files are passed over, so a script in a subdirectory of an
+    unrelated project doesn't take on that project's name. ValueError if one can't be parsed.
+    """
     for directory in (start, *start.parents):
-        if (directory / "pyproject.toml").is_file():
+        if (directory / "pyproject.toml").is_file() and "taskbird" in _pyproject(directory).get("tool", {}):
             return directory
     return None
 
 
 def _pyproject(root: Path) -> dict:
-    with open(root / "pyproject.toml", "rb") as f:
-        return tomllib.load(f)
+    path = root / "pyproject.toml"
+    with open(path, "rb") as f:
+        try:
+            return tomllib.load(f)
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"Can't parse {path}: {e}") from e
 
 
 def taskbird_config(root: Path) -> dict:
