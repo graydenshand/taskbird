@@ -29,7 +29,7 @@ File / object storage
 What to track:
 
 - Task run history (status, timestamps, logs)
-- Artifacts (reports, datasets, plots)
+- Artifacts (reports, datasets, plots), attached with `taskbird.attach()`
 
 The run record is the source of truth for a run's state (queued → running → succeeded / failed).
 

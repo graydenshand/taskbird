@@ -16,8 +16,10 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from typing import BinaryIO
 
 from taskbird import Pool, TaskRun
+from taskbird._attachments import Attachment
 
 
 class BackendError(Exception):
@@ -80,6 +82,21 @@ class RunStore(ABC):
     @abstractmethod
     def get_log(self, run_id: str) -> str | None:
         """A run's captured output, if any has been saved."""
+
+    @abstractmethod
+    def put_attachment(self, run_id: str, name: str, data: BinaryIO) -> None:
+        """Create or overwrite a file attached to a run, reading `data` to its end.
+
+        `name` has been through check_attachment_name.
+        """
+
+    @abstractmethod
+    def list_attachments(self, run_id: str) -> list[Attachment]:
+        """A run's attached files, sorted by name."""
+
+    @abstractmethod
+    def open_attachment(self, run_id: str, name: str) -> BinaryIO | None:
+        """A file attached to a run, open for reading; None if there isn't one. The caller closes it."""
 
     @abstractmethod
     def list_ids(self, since: datetime) -> list[str]:

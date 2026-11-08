@@ -12,22 +12,28 @@ Every backend is available as an environment to switch between, whichever
 one `--backend` picked; API requests say which with `backend`.
 
 Environment variables can be listed, set and deleted, but the API never returns a secret's value.
+
+Attachments are always served as downloads, never rendered: an HTML file a
+task attached would otherwise run as a page on this server's origin.
 """
 
 import json
 import re
+import shutil
 import threading
 import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from taskbird import Pool, TaskRun
+from taskbird._attachments import Attachment, check_attachment_name
 from taskbird._backend import BACKENDS, CLOUD_BACKENDS, deployment, make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
 from taskbird._runs import TERMINAL, utcnow
@@ -39,6 +45,8 @@ if TYPE_CHECKING:
 
 # Run ids are uuids; anything else is refused before it reaches a file path or S3 key
 LOG_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/log")
+ATTACHMENTS_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments")
+ATTACHMENT_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments/(?P<name>[^/]+)")
 VAR_PATH = re.compile(r"/api/vars/(?P<name>[^/]+)")
 DEFAULT_HOURS = 24
 DEFAULT_LIMIT = 200
@@ -54,6 +62,7 @@ class RunCache:
         self.backend = backend
         self._runs: dict[str, TaskRun] = {}
         self._logs: dict[str, str] = {}
+        self._attachments: dict[str, list[Attachment]] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(FETCH_THREADS)
 
@@ -83,6 +92,19 @@ class RunCache:
                 self._logs[run_id] = text
         return text
 
+    def attachments(self, run_id: str) -> list[Attachment]:
+        """A run's attachments. Cached once the run has finished, since nothing can be attached after that."""
+        with self._lock:
+            if run_id in self._attachments:
+                return self._attachments[run_id]
+        # Read the record first: tasks attach before their run is marked finished
+        run = self.backend.run_store.get(run_id)
+        found = self.backend.run_store.list_attachments(run_id)
+        if run is not None and run.status in TERMINAL:
+            with self._lock:
+                self._attachments[run_id] = found
+        return found
+
 
 def _pool_json(pool: Pool) -> dict:
     return {
@@ -97,6 +119,14 @@ def _pool_json(pool: Pool) -> dict:
 
 def _run_json(run: TaskRun) -> dict:
     return json.loads(run.to_json())
+
+
+def _attachment_json(attachment: Attachment) -> dict:
+    return {
+        "name": attachment.name,
+        "size": attachment.size,
+        "updated_at": attachment.updated_at.isoformat() if attachment.updated_at else None,
+    }
 
 
 def _var_json(var: Var) -> dict:
@@ -193,6 +223,29 @@ def make_handler(app: App, allowed_hosts: set[str]):
         def _json(self, status: int, data):
             self._send(status, json.dumps(data).encode(), "application/json")
 
+        def _download(self, backend: Backend, run_id: str, name: str):
+            try:
+                check_attachment_name(name)
+            except ValueError:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "No such attachment."})
+                return
+            data = backend.run_store.open_attachment(run_id, name)
+            if data is None:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "No such attachment."})
+                return
+            with closing(data):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                # No Content-Length: the body is streamed, and HTTP/1.0 ends it by closing the connection
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(data, self.wfile)
+                except BrokenPipeError, ConnectionResetError:
+                    pass  # the download was cancelled
+
         def _trusted(self) -> bool:
             # Rejecting other Host headers stops DNS rebinding: a web page
             # can't reach this server through a hostname it controls
@@ -218,6 +271,11 @@ def make_handler(app: App, allowed_hosts: set[str]):
                         self._json(HTTPStatus.NOT_FOUND, {"error": "No output saved for this run."})
                     else:
                         self._send(HTTPStatus.OK, text.encode(), "text/plain; charset=utf-8")
+                elif match := ATTACHMENTS_PATH.fullmatch(url.path):
+                    found = app.envs.runs(backend).attachments(match["run_id"])
+                    self._json(HTTPStatus.OK, {"attachments": [_attachment_json(a) for a in found]})
+                elif match := ATTACHMENT_PATH.fullmatch(url.path):
+                    self._download(app.envs.runs(backend).backend, match["run_id"], unquote(match["name"]))
                 elif url.path == "/api/deployment":
                     self._json(HTTPStatus.OK, app.deployment(backend))
                 elif url.path == "/api/vars":

@@ -2,6 +2,7 @@ import sys
 import traceback
 
 from taskbird import Pool, Status, TaskRun, _env
+from taskbird._attachments import collecting
 from taskbird._backend.abc import Backend, EnvStore
 from taskbird._logs import capture
 from taskbird._scheduler import downstream, enqueue
@@ -38,7 +39,8 @@ class Worker:
                     # variables that can't be loaded, fail the run with the reason in its log
                     if self.env is not None:
                         _env.apply(self.env.values())
-                    self.pool.get_task(run.task).func()
+                    with collecting(run.run_id, self.run_store):
+                        self.pool.get_task(run.task).func()
                 except Exception:  # noqa: BLE001
                     error = traceback.format_exc()
                     log.write(error)

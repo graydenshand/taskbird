@@ -44,6 +44,31 @@ unit of work keeps retries and run history simple.
 The exception is when steps need very different hardware. In that case, a small
 task on a cheap pool can enqueue the heavy work onto a bigger pool.
 
+## Attachments
+
+Tasks can keep files with their run, such as reports, datasets and plots, and download them from `taskbird ui`:
+
+```python
+@pool.task(run_every=timedelta(days=1))
+def listings_report():
+    df = load_listings()
+    taskbird.attach(df.to_csv(index=False).encode(), name="listings.csv")
+
+    fig.savefig(buffer := io.BytesIO(), format="png")
+    taskbird.attach(buffer, name="prices.png")
+
+    build_pdf("report.pdf")
+    taskbird.attach("report.pdf")  # named after the file
+```
+
+`attach()` takes a path, bytes, or a binary file object, and uploads it straight away. A file attached before the task
+fails is kept, so you can see how far the task got. Attaching the same name again replaces the earlier file.
+
+Names may use letters, digits, spaces and `._()-`, and can't start with `.`. Locally, attachments are stored under
+`.taskbird/runs/<run_id>.files/`. On AWS they're stored in the deployment's bucket under `attachments/<run_id>/`.
+
+`attach()` only works in the thread that runs the task. Calling it from a thread the task started raises an error.
+
 ## Environment variables
 
 Tasks read configuration, API keys, passwords and other credentials from

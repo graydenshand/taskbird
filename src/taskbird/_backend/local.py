@@ -6,12 +6,16 @@ Files (rather than in-memory lists) let several `taskbird start` processes and
 
 import json
 import os
+import shutil
+import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 from taskbird import TaskRun
+from taskbird._attachments import Attachment
 from taskbird._runs import run_id_floor, utcnow
 
 from .abc import Backend, EnvStore, Message, Queue, RunStore, Var, check_var_name
@@ -56,7 +60,8 @@ class DirQueue(Queue):
 
 
 class DirRunStore(RunStore):
-    """Run records as one JSON file per run, with its output in a .log file beside it."""
+    """Run records as one JSON file per run, with its output in a .log file
+    and its attachments in a .files directory beside it."""
 
     def __init__(self, root: Path):
         self.root = root
@@ -77,6 +82,41 @@ class DirRunStore(RunStore):
     def get_log(self, run_id: str) -> str | None:
         try:
             return (self.root / f"{run_id}.log").read_text()
+        except FileNotFoundError:
+            return None
+
+    def _files(self, run_id: str) -> Path:
+        return self.root / f"{run_id}.files"
+
+    def put_attachment(self, run_id: str, name: str, data: BinaryIO) -> None:
+        files = self._files(run_id)
+        files.mkdir(exist_ok=True)
+        # Written beside its final path and renamed into place, so readers never see part of a file.
+        # Attachment names can't start with ".", so the temporary file is never listed.
+        with tempfile.NamedTemporaryFile(dir=files, prefix=".", delete=False) as tmp:
+            try:
+                shutil.copyfileobj(data, tmp)
+            except BaseException:
+                Path(tmp.name).unlink()
+                raise
+        Path(tmp.name).replace(files / name)
+
+    def list_attachments(self, run_id: str) -> list[Attachment]:
+        try:
+            paths = sorted(self._files(run_id).iterdir())
+        except FileNotFoundError:
+            return []
+        found = []
+        for path in paths:
+            if path.name.startswith("."):
+                continue
+            stat = path.stat()
+            found.append(Attachment(path.name, stat.st_size, datetime.fromtimestamp(stat.st_mtime, UTC)))
+        return found
+
+    def open_attachment(self, run_id: str, name: str) -> BinaryIO | None:
+        try:
+            return (self._files(run_id) / name).open("rb")
         except FileNotFoundError:
             return None
 

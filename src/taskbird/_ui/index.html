@@ -76,6 +76,9 @@
   pre { margin: 8px 0 4px; padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; color: var(--fail); font-size: 12px; overflow: auto; max-height: 360px; }
   pre.log { color: var(--fg); max-height: 480px; white-space: pre-wrap; word-break: break-word; }
   .log-label { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  ul.files { list-style: none; margin: 4px 0 0; padding: 0; font-size: 13px; }
+  ul.files li { display: flex; gap: 10px; align-items: baseline; padding: 2px 0; }
+  ul.files a { font-family: var(--mono); font-size: 12px; color: var(--fg); }
   .deploy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
   .deploy .name { font-family: var(--mono); font-weight: 600; }
   .deploy .sep { color: var(--border); }
@@ -130,12 +133,13 @@
 const POLL_MS = 5000;
 const TERMINAL = new Set(["succeeded", "failed"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
+// files: run id -> { attachments, final }
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
 // env: the backend shown; deployment: its /api/deployment answer (cloud backends only)
 // vars: the env's environment variables (secret values never leave the server), null until loaded
 const state = {
   project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
-  open: new Set(), logs: new Map(), vars: null, varsError: null,
+  open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null,
 };
 const DEPLOY_POLL_MS = 30000;
 const DEPLOY_POLL_BUSY_MS = 5000;  // while a deploy is in progress
@@ -371,7 +375,30 @@ function detailRow(run) {
   ];
   return el("tr", { class: "detail" }, el("td", { colspan: 6 },
     el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")])),
+    filesBlock(run),
     logBlock(run)));
+}
+
+function fmtSize(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (bytes >= 1000 && i < units.length - 1) { bytes /= 1000; i++; }
+  return `${i ? bytes.toFixed(1) : bytes} ${units[i]}`;
+}
+
+function filesBlock(run) {
+  const files = state.files.get(run.run_id)?.attachments;
+  if (!files?.length) return null;
+  const href = (name) => withEnv(`/api/runs/${run.run_id}/attachments/${encodeURIComponent(name)}`);
+  return [el("div", { class: "log-label" }, "Attachments"), el("ul", { class: "files" }, files.map((f) =>
+    el("li", {}, el("a", { href: href(f.name), download: f.name }, f.name), el("span", { class: "muted" }, fmtSize(f.size)))))];
+}
+
+async function loadFiles(run) {
+  if (run.status === "queued" || state.files.get(run.run_id)?.final) return;
+  const final = TERMINAL.has(run.status);  // nothing is attached after a run finishes
+  const { attachments } = await api(withEnv(`/api/runs/${run.run_id}/attachments`));
+  state.files.set(run.run_id, { attachments, final });
 }
 
 function logBlock(run) {
@@ -405,7 +432,7 @@ async function loadLog(run) {
 
 async function loadOpenLogs() {
   const open = state.runs.filter((run) => state.open.has(run.run_id));
-  await Promise.all(open.map(loadLog));
+  await Promise.all([...open.map(loadLog), ...open.map(loadFiles)]);
 }
 
 let scrollPositions = new Map();
@@ -428,7 +455,7 @@ function renderRuns() {
       if (open) state.open.delete(run.run_id);
       else {
         state.open.add(run.run_id);
-        loadLog(run).then(renderRuns, (e) => setStatus(e.message, true));
+        Promise.all([loadLog(run), loadFiles(run)]).then(renderRuns, (e) => setStatus(e.message, true));
       }
       renderRuns();
     };
@@ -539,7 +566,7 @@ async function switchEnv(env) {
   url.searchParams.set("env", env);
   history.replaceState(null, "", url);
   // Runs and logs belong to one environment; filters carry over
-  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map(), vars: null, varsError: null });
+  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null });
   render();
   renderDeployment();
   renderVars();

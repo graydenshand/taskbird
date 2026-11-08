@@ -10,3 +10,4 @@ pool = taskbird.Pool("default")
 def hello():
     name = os.environ.get("NAME", "World")
     print(f"{datetime.now().isoformat()} - Hello {name}")
+    taskbird.attach("README.md")

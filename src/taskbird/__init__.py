@@ -20,15 +20,23 @@ def check_the_weather():
 def sync_crm():
     # Set with `taskbird env set CRM_API_KEY`
     client = Client(api_key=os.environ["CRM_API_KEY"])
+
+
+@pool.task(run_every=timedelta(days=1))
+def daily_report():
+    build_report("report.pdf")
+    # Kept with the run, to download from `taskbird ui`
+    taskbird.attach("report.pdf")
 ```
 """
 
 import re
 from datetime import timedelta
 
+from ._attachments import attach
 from ._runs import Status, TaskRun
 
-__all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun"]
+__all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun", "attach"]
 
 
 class Task:

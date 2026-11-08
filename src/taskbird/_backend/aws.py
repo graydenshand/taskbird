@@ -1,7 +1,8 @@
 """AWS deployment: one CloudFormation stack per project.
 
 - S3 bucket: run records (runs/<run_id>.json), their output
-  (logs/<run_id>.log) and scheduler state
+  (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>) and
+  scheduler state
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
@@ -23,6 +24,7 @@ parameters under /<stack>/), so they can be set before the first deploy;
 import base64
 import json
 import math
+import mimetypes
 import os
 import re
 import sys
@@ -33,12 +35,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 from urllib.request import Request, urlopen
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from taskbird import Pool, TaskRun
+from taskbird._attachments import Attachment
 from taskbird._config import taskbird_config
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from taskbird._runs import run_id_floor, utcnow
@@ -79,6 +83,7 @@ MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQ
 RUNS_PREFIX = "runs/"
 # Outside runs/, so listing runs doesn't list logs too
 LOGS_PREFIX = "logs/"
+ATTACHMENTS_PREFIX = "attachments/"
 LAST_TICK_KEY = "scheduler/last_tick"
 
 
@@ -161,6 +166,29 @@ class S3RunStore(RunStore):
         except self.s3.exceptions.NoSuchKey:
             return None
         return response["Body"].read().decode()
+
+    def put_attachment(self, run_id: str, name: str, data: BinaryIO) -> None:
+        # upload_fileobj streams large files in parts rather than reading them into memory
+        content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        self.s3.upload_fileobj(
+            data, self.bucket, f"{ATTACHMENTS_PREFIX}{run_id}/{name}", ExtraArgs={"ContentType": content_type}
+        )
+
+    def list_attachments(self, run_id: str) -> list[Attachment]:
+        prefix = f"{ATTACHMENTS_PREFIX}{run_id}/"
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+        return [
+            Attachment(obj["Key"].removeprefix(prefix), obj["Size"], obj["LastModified"])
+            for page in pages
+            for obj in page.get("Contents", [])
+        ]
+
+    def open_attachment(self, run_id: str, name: str) -> BinaryIO | None:
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=f"{ATTACHMENTS_PREFIX}{run_id}/{name}")
+        except self.s3.exceptions.NoSuchKey:
+            return None
+        return response["Body"]
 
     def list_ids(self, since: datetime) -> list[str]:
         # Keys list in ascending order and run ids sort by creation time, so
