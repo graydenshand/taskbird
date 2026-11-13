@@ -67,11 +67,14 @@ If the scheduler misses several times, for example while it isn't running, only 
 
 ### Running locally
 
-You can run a worker locally, with or without a scheduler.
+You can run workers locally, with or without a scheduler.
 
 ```sh
 taskbird start [--with-scheduler]
 ```
+
+Each pool's worker runs in its own process, and is restarted if it exits. Ctrl+C
+stops them, and marks any runs they were in the middle of as failed.
 
 ### Deployment
 
@@ -326,8 +329,56 @@ removed since its run was queued isn't retried.
 On AWS, a pool with `min_workers=0` can scale to zero while a retry waits; a
 worker starts once the retry is due, which can take a minute or two.
 
-Only exceptions are retried. A worker that dies mid-run (e.g. out of memory) is a separate case: SQS
-delivers the same run to another worker, up to three times.
+Runs that [time out](#timeouts-and-cancelling), or whose [worker dies](#when-a-worker-dies), count as failed
+attempts and are retried the same way. [Cancelled](#timeouts-and-cancelling) runs aren't retried.
+
+## Timeouts and cancelling
+
+A run that takes longer than its task's `timeout` is stopped, and fails with an
+error like `Timed out after 30m`. Its log keeps the output up to then. Timeouts
+are 12 hours unless the task, or its pool, sets one; `None` means no limit.
+
+```python
+etl = taskbird.Pool("etl", timeout=timedelta(hours=1))  # every task in the pool, unless it sets its own
+
+
+@etl.task(timeout=timedelta(minutes=10))
+def sync_crm(): ...
+
+
+@etl.task(timeout=None)  # runs as long as it takes
+def backfill(): ...
+```
+
+To cancel a queued or running run, use `taskbird cancel <run_id>`, or Cancel run in
+`taskbird ui`. A queued run never starts. A cancelled run isn't retried and doesn't call a
+[failure handler](#failure-alerts).
+
+Python can't stop a running task's thread, so a worker stops a run by exiting, and
+another worker takes its place: `taskbird start` restarts it straight away, and on
+AWS, ECS starts a new worker, which takes a minute or so. Workers check their run
+every 2 seconds locally and every 20 seconds on AWS, so that's how long a cancel or
+timeout can take to stop a task.
+
+## When a worker dies
+
+If a worker dies in the middle of a run (it runs out of memory, crashes, or its
+host fails), the run is marked failed with the reason, e.g.
+
+```
+The worker running this task stopped: OutOfMemoryError: Container killed due to memory usage.
+It most likely ran out of memory; try giving its pool more `memory`.
+```
+
+Locally, `taskbird start` sees this as soon as the worker's process exits. On AWS, the
+scheduler Lambda checks every minute for workers that have stopped sending
+heartbeats, so it takes two or three minutes. The run then counts as a failed attempt:
+it's [retried](#retries) if its task has retries left, and otherwise its
+[failure handler](#failure-alerts) is called, on another worker in the pool. A run is
+never run again by the queue itself: SQS hands each message to one worker, once.
+
+Output a task printed in its last few seconds may be missing from the run's log
+(on AWS, its last 5 seconds; it's still in the worker's CloudWatch logs).
 
 ## Failure alerts
 
@@ -371,8 +422,9 @@ What the handler prints is added to the end of the run's log. If it raises, the
 traceback goes there and to the worker's output; the run stays failed, and the
 handler isn't called again.
 
-Not covered yet: runs whose worker dies mid-run (e.g. out of memory), and
-failures to import your code at all, call no handler.
+It's also called for runs that [time out](#timeouts-and-cancelling), and runs whose
+[worker died](#when-a-worker-dies), on another worker. It isn't called for cancelled runs,
+or if your code can't be imported at all.
 
 ## Monitoring
 
@@ -382,6 +434,7 @@ taskbird ui                  # browse run history for the local target
 taskbird --target prod ui    # ... or a deployment, using your own AWS credentials
 taskbird runs show <run_id>  # one run: status, times, inputs, attachments, error
 taskbird logs <run_id>       # one run's output
+taskbird cancel <run_id>     # cancel a queued or running run
 taskbird ui --run <run_id>   # the UI, opened on one run
 ```
 

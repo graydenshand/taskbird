@@ -1,7 +1,8 @@
 """Capturing a run's output.
 
-Workers for several pools can share a process (`taskbird start` runs one per
-thread), so output can't be captured by swapping sys.stdout per run. Instead
+Workers for several pools can share a process (as in tests, or a worker
+calling a failure handler while a run's thread carries on), so output can't
+be captured by swapping sys.stdout per run. Instead
 sys.stdout and sys.stderr are replaced once with tees that copy writes to
 the current thread's run log, if it has one, and always pass them through,
 so output still reaches the terminal or the cloud's log service.

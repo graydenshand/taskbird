@@ -16,9 +16,10 @@ class Status(StrEnum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
-TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED})
+TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED, Status.CANCELLED})
 """Statuses a run never leaves, so their records can be cached."""
 
 
@@ -61,6 +62,9 @@ class TaskRun:
     attempt: int = 1
     retry_of: str | None = None
     first_attempt: str | None = None
+    # Whether what follows the run's end has happened: queueing its run_after
+    # tasks, or its retry or failure handler. See Worker.settle
+    settled: bool = False
 
     @classmethod
     def new(
@@ -105,8 +109,14 @@ class TaskRun:
     def failed(self, error: str) -> TaskRun:
         return replace(self, status=Status.FAILED, finished_at=utcnow(), error=error)
 
+    def cancelled(self) -> TaskRun:
+        # Nothing follows a cancelled run, so it's settled already
+        return replace(self, status=Status.CANCELLED, finished_at=utcnow(), settled=True)
+
     def priced(self, hourly: float) -> TaskRun:
         """This finished run, with its cost at `hourly` USD per hour of run time."""
+        if self.started_at is None:
+            return self
         hours = (self.finished_at - self.started_at).total_seconds() / 3600
         return replace(self, cost=hours * hourly)
 
@@ -122,6 +132,38 @@ class TaskRun:
         data = json.loads(raw)
         data["status"] = Status(data["status"])
         for key in ("scheduled_for", "queued_at", "started_at", "finished_at"):
+            if data[key] is not None:
+                data[key] = datetime.fromisoformat(data[key])
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class Heartbeat:
+    """A worker's note that it's running a run, rewritten every few seconds while it does.
+
+    An index of what's running, for the watchdog: the run's record stays the
+    source of truth, so a stale or missing heartbeat is corrected by reading it.
+    """
+
+    run_id: str
+    pool: str
+    # Which worker: backend specific, e.g. a process id, or an ECS task ARN
+    worker: str
+    beat_at: datetime
+    # When the run times out, if it does
+    deadline: datetime | None = None
+
+    def to_json(self) -> str:
+        data = asdict(self)
+        for key in ("beat_at", "deadline"):
+            if data[key] is not None:
+                data[key] = data[key].isoformat()
+        return json.dumps(data)
+
+    @classmethod
+    def from_json(cls, raw: str) -> Heartbeat:
+        data = json.loads(raw)
+        for key in ("beat_at", "deadline"):
             if data[key] is not None:
                 data[key] = datetime.fromisoformat(data[key])
         return cls(**data)

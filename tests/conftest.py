@@ -1,3 +1,4 @@
+import json
 import threading
 from datetime import UTC, datetime
 from http.client import HTTPConnection
@@ -56,16 +57,19 @@ def drain(backend, pools, all_runs):
 
 @pytest.fixture
 def ui(tmp_path, pools):
-    """A running UI server for a local project in tmp_path, and a function to GET from it."""
+    """A running UI server for a local project in tmp_path, and a function to request from it (GET by default)."""
     project = Project(root=tmp_path, app="app", name=None, pools=pools)
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(project), set()))
     port = server.server_address[1]
     server.RequestHandlerClass = make_handler(App(project), {f"127.0.0.1:{port}"})
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def get(path):
+    def get(path, method="GET", json_body=None):
         conn = HTTPConnection("127.0.0.1", port)
-        conn.request("GET", path)
+        if json_body is None:
+            conn.request(method, path)
+        else:
+            conn.request(method, path, json.dumps(json_body), {"Content-Type": "application/json"})
         response = conn.getresponse()
         return response, response.read()
 

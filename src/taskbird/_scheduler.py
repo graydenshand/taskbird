@@ -4,7 +4,7 @@ from datetime import datetime
 from taskbird import Pool, Task, TaskRun
 from taskbird._backend.abc import Backend
 from taskbird._inputs import check_inputs
-from taskbird._runs import utcnow
+from taskbird._runs import Status, utcnow
 
 
 def describe_schedule(task: Task) -> list[str]:
@@ -38,6 +38,17 @@ def enqueue(
     queue.put(run)
     backend.wake(pool, 1)
     return run
+
+
+def cancel_run(backend: Backend, run_id: str) -> tuple[TaskRun | None, bool]:
+    """Cancel a queued or running run. Returns its record, and whether it was cancelled (False if it had finished).
+
+    Only the record changes. A worker that claims a cancelled run's message
+    skips it, and one running it sees the change on its next heartbeat and stops.
+    """
+    return backend.run_store.update(
+        run_id, lambda r: r.cancelled() if r.status in (Status.QUEUED, Status.RUNNING) else None
+    )
 
 
 def downstream(pools: list[Pool], upstream: Task) -> list[tuple[Pool, Task]]:

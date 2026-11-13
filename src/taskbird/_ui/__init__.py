@@ -16,6 +16,8 @@ from the backend on each refresh; their history is left to the cloud console.
 
 Environment variables can be listed, set and deleted, but the API never returns a secret's value.
 
+Queued and running runs can be cancelled.
+
 Attachments are always served as downloads, never rendered: an HTML file a
 task attached would otherwise run as a page on this server's origin.
 """
@@ -41,7 +43,7 @@ from taskbird._backend import deployment, make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, PoolStatus, Var, check_var_name
 from taskbird._inputs import InputError, params
 from taskbird._runs import TERMINAL, utcnow
-from taskbird._scheduler import describe_schedule, enqueue, find_task
+from taskbird._scheduler import cancel_run, describe_schedule, enqueue, find_task
 from taskbird._source import source_fingerprint
 
 if TYPE_CHECKING:
@@ -53,6 +55,7 @@ RUN_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})")
 LOG_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/log")
 ATTACHMENTS_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments")
 ATTACHMENT_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments/(?P<name>[^/]+)")
+CANCEL_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/cancel")
 VAR_PATH = re.compile(r"/api/vars/(?P<name>[^/]+)")
 DEFAULT_HOURS = 24
 DEFAULT_LIMIT = 200
@@ -390,11 +393,23 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 app.envs.env_store(request.get("target", app.project.target.name)).put(name, value, secret)
                 self._json(HTTPStatus.CREATED, {"name": name})
 
+            def cancel(run_id: str):
+                env = app.envs.runs(body().get("target", app.project.target.name))
+                run, cancelled = cancel_run(env.backend, run_id)
+                if run is None:
+                    raise LookupError(f"No run {run_id}.")
+                if not cancelled:
+                    self._json(HTTPStatus.CONFLICT, {"error": f"It has already finished ({run.status.value})."})
+                    return
+                self._json(HTTPStatus.OK, {"run": _run_json(run)})
+
             if path == "/api/enqueue":
                 self._errors(
                     enqueue_task,
                     'Expected {task, inputs?}, e.g. {"task": "default.ingest", "inputs": {"path": "a.csv"}}.',
                 )
+            elif match := CANCEL_PATH.fullmatch(path):
+                self._errors(lambda: cancel(match["run_id"]), "Expected {target?}.")
             elif path == "/api/vars":
                 self._errors(
                     set_var,

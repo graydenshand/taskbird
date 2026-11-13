@@ -1,7 +1,10 @@
 import json
+import os
 import re
+import signal
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -23,8 +26,10 @@ from taskbird._config import (
 )
 from taskbird._images import ImageError
 from taskbird._inputs import InputError
-from taskbird._scheduler import Scheduler, describe_schedule, find_task
+from taskbird._scheduler import Scheduler, cancel_run, describe_schedule, find_task
 from taskbird._scheduler import enqueue as enqueue_run
+from taskbird._supervisor import Supervisor
+from taskbird._watchdog import Watchdog
 from taskbird._worker import Worker
 
 
@@ -101,20 +106,52 @@ def cli(ctx: click.Context, app: str | None, target_name: str | None):
 @click.option("--with-scheduler", is_flag=True, help="Also enqueue runs as they come due.")
 @click.pass_obj
 def start(project: Project, pool_names: tuple[str, ...], with_scheduler: bool):
-    """Run a worker for every pool in this process, and optionally the scheduler."""
+    """Run a worker for every pool, each in its own process, and optionally the scheduler.
+
+    Workers that exit, e.g. to stop a run that timed out or was cancelled, are
+    restarted. Locally, this also finds runs whose worker died and marks them failed.
+    """
     if with_scheduler and project.target.cloud:
         # Deployments schedule on their own, and a second scheduler would queue runs twice
         raise click.UsageError("--with-scheduler only works with the local target.")
     pools = [project.pool(name) for name in pool_names] if pool_names else project.pools
-    loops = [Worker(project.backend, pool, project.pools, env=project.env).loop for pool in pools]
-    if with_scheduler:
-        loops.append(Scheduler(project.backend, project.pools).loop)
-    if not loops:
+    if not pools:
         raise click.UsageError(f"App {project.app!r} defines no pools.")
-    *background, main = loops
-    for loop in background:
-        threading.Thread(target=loop, daemon=True).start()
-    main()
+    if with_scheduler:
+        threading.Thread(target=Scheduler(project.backend, project.pools).loop, daemon=True).start()
+    # Deployments run their own watchdog, in the scheduler Lambda
+    watchdog = None if project.target.cloud else Watchdog(project.backend, [pool.pool_name for pool in project.pools])
+    # Workers find the project the same way this did, from the same directory
+    os.environ["TASKBIRD_APP"] = project.app
+    os.environ["TASKBIRD_TARGET"] = project.target.name
+
+    def command(pool_name: str) -> list[str]:
+        return [sys.executable, "-m", "taskbird", "worker", "--pool", pool_name]
+
+    Supervisor(command, [pool.pool_name for pool in pools], watchdog).run()
+
+
+def _exit_with_parent(parent: int):
+    """Exit once `taskbird start` has, e.g. if it was killed, rather than run on unsupervised."""
+    while os.getppid() == parent:
+        time.sleep(1)
+    os._exit(1)
+
+
+@cli.command(hidden=True)
+@click.option("--pool", "pool_name", required=True, help="The pool to run a worker for.")
+@click.pass_obj
+def worker(project: Project, pool_name: str):
+    """Run one worker for a pool in this process: deployed workers, and each of `taskbird start`'s.
+
+    It exits to stop a run that times out or is cancelled; whatever started it starts another.
+    """
+    if os.environ.get("TASKBIRD_SUPERVISED") == "1":
+        # `taskbird start` stops its workers itself on Ctrl+C, so their runs are marked as stopped
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        threading.Thread(target=_exit_with_parent, args=(os.getppid(),), daemon=True).start()
+    pool = project.pool(pool_name)
+    Worker(project.backend, pool, project.pools, env=project.env, exit_on_stop=True).loop()
 
 
 @cli.command()
@@ -219,6 +256,26 @@ def _get_run(project: Project, run_id: str) -> TaskRun:
 
 def _when(t: datetime | None) -> str:
     return t.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if t is not None else "-"
+
+
+@cli.command()
+@click.argument("run_id", callback=_run_id)
+@click.pass_obj
+def cancel(project: Project, run_id: str):
+    """Cancel a queued or running run.
+
+    A queued run won't start. A running run's task is stopped within a few
+    seconds locally, or within about 20 seconds when deployed, by restarting its worker.
+    Cancelled runs aren't retried and don't call failure handlers.
+    """
+    _get_run(project, run_id)
+    try:
+        run, cancelled = cancel_run(project.backend, run_id)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    if not cancelled:
+        raise click.ClickException(f"{run.pool}.{run.task} {run_id} has already finished ({run.status.value}).")
+    click.echo(f"Cancelled {run.pool}.{run.task} {run_id}.")
 
 
 @cli.group()

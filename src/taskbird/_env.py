@@ -17,8 +17,8 @@ _shadowed: dict[str, str | None] = {}
 def apply(values: dict[str, str]):
     """Make `values` the project's variables in `os.environ`, undoing ones no longer set.
 
-    `taskbird start` runs a worker per pool on threads, which share os.environ;
-    they all load the same variables, so the lock only keeps the bookkeeping straight.
+    Workers in one process (as in tests) share os.environ; they all load the
+    same variables, so the lock only keeps the bookkeeping straight.
     """
     with _lock:
         for name in [name for name in _shadowed if name not in values]:

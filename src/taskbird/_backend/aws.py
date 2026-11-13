@@ -1,18 +1,20 @@
 """AWS deployment: one CloudFormation stack per project and target.
 
 - S3 bucket: run records (runs/<run_id>.json), their output
-  (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>) and
-  scheduler state
+  (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>),
+  heartbeats of running runs (heartbeats/<run_id>.json) and scheduler state
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
   worker itself when it queues runs for a pool scaled to zero, since waiting
-  for SQS metrics to trigger scale-out can take minutes.
+  for SQS metrics to trigger scale-out can take minutes. Each invocation also
+  runs the watchdog (see _watchdog.py): it marks runs whose worker died as
+  failed, drains the dead letter queues, and stops workers that outlive their runs.
 
 Every container runs the project image with taskbird's own CLI and TASKBIRD_APP,
 TASKBIRD_TARGET, TASKBIRD_STACK and TASKBIRD_BUCKET set:
 
-- Worker (fargate service per pool): `python -m taskbird start --pool <name>`
+- Worker (fargate service per pool): `python -m taskbird worker --pool <name>`
 - Scheduler (lambda): `python -m taskbird lambda-scheduler`, one `Scheduler.tick` per invocation
 
 The ECR repository lives outside the stack, because the image has to be
@@ -52,9 +54,10 @@ from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
 from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
-from taskbird._runs import run_id_floor, utcnow
+from taskbird._runs import Heartbeat, run_id_floor, utcnow
 from taskbird._scheduler import Scheduler
 from taskbird._source import source_fingerprint
+from taskbird._watchdog import Watchdog
 
 from .abc import (
     Backend,
@@ -74,11 +77,15 @@ ECS_ARCHITECTURES = {LINUX_ARM64: "ARM64", LINUX_AMD64: "X86_64"}
 LAMBDA_ARCHITECTURES = {LINUX_ARM64: "arm64", LINUX_AMD64: "x86_64"}
 
 # Claimed messages stay invisible while a heartbeat keeps extending them, so
-# runs can be long but a crashed worker's run reappears within a minute
+# runs can be long but a crashed worker's message is given up on within a minute
 VISIBILITY_TIMEOUT = 60
 HEARTBEAT_INTERVAL = 20
-# Runs that crash their worker this many times go to the dead letter queue
-MAX_RECEIVES = 3
+# A message is received once: if its worker dies, it goes to the dead letter queue, where the
+# watchdog finds it. A run lost with its worker counts as a failed attempt for retries instead
+# of being run again by SQS
+MAX_RECEIVES = 1
+# A worker that hasn't written a heartbeat for this long is taken to be gone
+STALE_HEARTBEAT = timedelta(minutes=2)
 # The longest ECS task scale-in protection allows, in minutes
 MAX_PROTECTION = 2880
 
@@ -103,7 +110,9 @@ RUNS_PREFIX = "runs/"
 # Outside runs/, so listing runs doesn't list logs too
 LOGS_PREFIX = "logs/"
 ATTACHMENTS_PREFIX = "attachments/"
+HEARTBEATS_PREFIX = "heartbeats/"
 LAST_TICK_KEY = "scheduler/last_tick"
+CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict")
 
 
 class DeployError(BackendError):
@@ -116,9 +125,10 @@ class DeployError(BackendError):
 class SQSQueue(Queue):
     """A pool's SQS queue."""
 
-    def __init__(self, sqs, url: str):
+    def __init__(self, sqs, url: str, dlq_url: str | None = None):
         self.sqs = sqs
         self.url = url
+        self.dlq_url = dlq_url
         self._heartbeats: dict[str, threading.Event] = {}
 
     def put(self, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
@@ -149,8 +159,27 @@ class SQSQueue(Queue):
             )
 
     def ack(self, message: Message) -> None:
-        self._heartbeats.pop(message.receipt).set()
+        stop = self._heartbeats.pop(message.receipt, None)
+        if stop is None:
+            return  # acked already
+        stop.set()
         self.sqs.delete_message(QueueUrl=self.url, ReceiptHandle=message.receipt)
+
+    def abandoned(self) -> list[Message]:
+        """What's in the dead letter queue: messages whose worker stopped extending them."""
+        if self.dlq_url is None:
+            return []
+        found = []
+        for _ in range(10):  # up to 100 a tick; the rest wait for the next
+            response = self.sqs.receive_message(QueueUrl=self.dlq_url, MaxNumberOfMessages=10, WaitTimeSeconds=0)
+            messages = response.get("Messages", [])
+            found += [Message(TaskRun.from_json(m["Body"]), m["ReceiptHandle"]) for m in messages]
+            if len(messages) < 10:
+                break
+        return found
+
+    def discard(self, message: Message) -> None:
+        self.sqs.delete_message(QueueUrl=self.dlq_url, ReceiptHandle=message.receipt)
 
 
 class S3RunStore(RunStore):
@@ -160,12 +189,13 @@ class S3RunStore(RunStore):
         self.s3 = s3
         self.bucket = bucket
 
-    def put(self, run: TaskRun) -> None:
+    def put(self, run: TaskRun, **condition) -> None:
         self.s3.put_object(
             Bucket=self.bucket,
             Key=f"{RUNS_PREFIX}{run.run_id}.json",
             Body=run.to_json().encode(),
             ContentType="application/json",
+            **condition,
         )
 
     def get(self, run_id: str) -> TaskRun | None:
@@ -174,6 +204,48 @@ class S3RunStore(RunStore):
         except self.s3.exceptions.NoSuchKey:
             return None
         return TaskRun.from_json(response["Body"].read().decode())
+
+    def update(self, run_id: str, change) -> tuple[TaskRun | None, bool]:
+        # A conditional write on the record's ETag: if another writer got there first, read it again
+        for _ in range(10):
+            try:
+                response = self.s3.get_object(Bucket=self.bucket, Key=f"{RUNS_PREFIX}{run_id}.json")
+            except self.s3.exceptions.NoSuchKey:
+                return None, False
+            run = TaskRun.from_json(response["Body"].read().decode())
+            changed = change(run)
+            if changed is None:
+                return run, False
+            try:
+                self.put(changed, IfMatch=response["ETag"])
+            except ClientError as e:
+                if e.response["Error"]["Code"] in CONFLICT_CODES:
+                    continue
+                raise
+            return changed, True
+        raise BackendError(f"Couldn't update run {run_id}: it kept changing while being updated.")
+
+    def put_heartbeat(self, heartbeat: Heartbeat) -> None:
+        self.s3.put_object(
+            Bucket=self.bucket,
+            Key=f"{HEARTBEATS_PREFIX}{heartbeat.run_id}.json",
+            Body=heartbeat.to_json().encode(),
+            ContentType="application/json",
+        )
+
+    def delete_heartbeat(self, run_id: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=f"{HEARTBEATS_PREFIX}{run_id}.json")
+
+    def heartbeats(self) -> list[Heartbeat]:
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=HEARTBEATS_PREFIX)
+        found = []
+        for key in (obj["Key"] for page in pages for obj in page.get("Contents", [])):
+            try:
+                response = self.s3.get_object(Bucket=self.bucket, Key=key)
+            except self.s3.exceptions.NoSuchKey:
+                continue  # the run ended meanwhile
+            found.append(Heartbeat.from_json(response["Body"].read().decode()))
+        return found
 
     def put_log(self, run_id: str, text: str) -> None:
         self.s3.put_object(
@@ -285,7 +357,13 @@ class SSMEnvStore(EnvStore):
 
 
 class AWSBackend(Backend):
-    """SQS queue per pool, run records in S3."""
+    """SQS queue per pool, run records in S3.
+
+    A worker is its ECS task, by ARN: the watchdog asks ECS why a worker
+    stopped, and stops workers with it.
+    """
+
+    heartbeat_interval = HEARTBEAT_INTERVAL
 
     def __init__(self, stack: str, bucket: str, session: boto3.Session | None = None):
         self.stack = stack
@@ -297,6 +375,7 @@ class AWSBackend(Backend):
         self.cloudwatch = session.client("cloudwatch")
         self._run_store = S3RunStore(self.s3, bucket)
         self._queues: dict[str, SQSQueue] = {}
+        self._worker_id: str | None = None
 
     @classmethod
     def from_env(cls) -> AWSBackend:
@@ -337,7 +416,8 @@ class AWSBackend(Backend):
                 if e.response["Error"]["Code"] not in MISSING_QUEUE_CODES:
                     raise
                 raise DeployError(f"Pool {pool_name!r} isn't deployed yet. Deploy again to add it.") from None
-            self._queues[pool_name] = SQSQueue(self.sqs, url["QueueUrl"])
+            # Its dead letter queue's URL follows from its own: they differ only in name
+            self._queues[pool_name] = SQSQueue(self.sqs, url["QueueUrl"], url["QueueUrl"] + "-dlq")
         return self._queues[pool_name]
 
     @property
@@ -357,6 +437,41 @@ class AWSBackend(Backend):
             yield
         finally:
             _set_task_protection(agent, False)
+
+    def leave_running(self) -> None:
+        if (agent := os.environ.get("ECS_AGENT_URI")) is not None:
+            _set_task_protection(agent, False)
+
+    def worker_id(self) -> str:
+        if self._worker_id is None:
+            self._worker_id = _ecs_task_arn() or super().worker_id()
+        return self._worker_id
+
+    def worker_gone(self, heartbeat: Heartbeat, now: datetime) -> str | None:
+        if now - heartbeat.beat_at <= STALE_HEARTBEAT:
+            return None
+        silent = f"it stopped sending heartbeats at {heartbeat.beat_at:%H:%M:%S} UTC"
+        if not heartbeat.worker.startswith("arn:"):
+            return silent
+        try:
+            tasks = self.ecs.describe_tasks(cluster=self.stack, tasks=[heartbeat.worker])["tasks"]
+        except (BotoCoreError, ClientError) as e:
+            print(f"Couldn't look up worker {heartbeat.worker}: {e}", file=sys.stderr)
+            return silent
+        if not tasks or tasks[0]["lastStatus"] != "STOPPED":
+            # Still running but silent: stuck, e.g. in native code that never releases the GIL
+            return silent
+        return _stopped_reason(tasks[0]) or silent
+
+    def stop_worker(self, worker: str, reason: str) -> None:
+        if not worker.startswith("arn:"):
+            return
+        try:
+            self.ecs.stop_task(cluster=self.stack, task=worker, reason=f"taskbird: {reason}"[:1024])
+        except (BotoCoreError, ClientError) as e:
+            print(f"Couldn't stop worker {worker}: {e}", file=sys.stderr)
+            return
+        print(f"Stopped worker {worker}: {reason}")
 
     def pool_status(self, pools: list[Pool]) -> dict[str, PoolStatus]:
         names = [pool.pool_name for pool in pools]
@@ -454,6 +569,29 @@ def fargate_price(cpu: float, memory: float, arch: str, disk: int = FREE_DISK) -
     return cpu * per_cpu + memory * per_gb + max(0, disk - FREE_DISK) * DISK_PRICE
 
 
+def _ecs_task_arn() -> str | None:
+    """This container's ECS task ARN, from the task metadata endpoint; None outside ECS."""
+    uri = os.environ.get("ECS_CONTAINER_METADATA_URI_V4")
+    if uri is None:
+        return None
+    try:
+        with urlopen(f"{uri}/task", timeout=5) as response:
+            return json.load(response)["TaskARN"]
+    except (OSError, KeyError, ValueError) as e:
+        print(f"Couldn't read the ECS task metadata: {e}", file=sys.stderr)
+        return None
+
+
+def _stopped_reason(task: dict) -> str | None:
+    """Why a stopped ECS task stopped, e.g. "OutOfMemoryError: Container killed due to memory usage"."""
+    for container in task.get("containers", []):
+        if container.get("reason"):
+            return container["reason"]
+        if container.get("exitCode") not in (None, 0):
+            return f"its container exited with exit code {container['exitCode']}"
+    return task.get("stoppedReason")
+
+
 def _set_task_protection(agent_uri: str, enabled: bool):
     body = {"ProtectionEnabled": enabled}
     if enabled:
@@ -499,11 +637,22 @@ def serve_lambda(handler):
 
 
 def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
-    """Run one scheduler tick per Lambda invocation."""
+    """Run one scheduler tick, and one watchdog tick, per Lambda invocation.
+
+    With the target's `schedules` off, only the watchdog runs.
+    """
+    watchdog = Watchdog(backend, [pool.pool_name for pool in pools])
+    schedules = os.environ.get("TASKBIRD_SCHEDULES", "1") == "1"
 
     def handler(event):
         now = utcnow()
-        last_tick = backend.claim_tick(now)
+        # Whatever the scheduler does: it's how lost runs are found
+        try:
+            watchdog.tick(now)
+        except Exception:  # noqa: BLE001
+            # e.g. S3 unreachable; scheduling still goes ahead, and the next tick tries again
+            traceback.print_exc()
+        last_tick = backend.claim_tick(now) if schedules else None
         if last_tick is None:
             return {"queued": []}
         runs = Scheduler(backend, pools, last_tick).tick(now)
@@ -890,7 +1039,7 @@ def _pool_resources(
                     _policy(
                         "taskbird-worker",
                         [
-                            *_bucket_statements("s3:GetObject", "s3:PutObject"),
+                            *_bucket_statements("s3:GetObject", "s3:PutObject", "s3:DeleteObject"),
                             {
                                 "Effect": "Allow",
                                 "Action": [
@@ -949,7 +1098,7 @@ def _pool_resources(
                         "Name": "worker",
                         "Image": image.uri,
                         "Essential": True,
-                        "Command": ["python", "-m", "taskbird", "start", "--pool", pool.pool_name],
+                        "Command": ["python", "-m", "taskbird", "worker", "--pool", pool.pool_name],
                         "Environment": [{"Name": k, "Value": v} for k, v in env.items()],
                         "LogConfiguration": {
                             "LogDriver": "awslogs",
@@ -1151,11 +1300,25 @@ def build_template(
                     _policy(
                         "taskbird-scheduler",
                         [
-                            *_bucket_statements("s3:GetObject", "s3:PutObject"),
+                            *_bucket_statements("s3:GetObject", "s3:PutObject", "s3:DeleteObject"),
                             {
                                 "Effect": "Allow",
                                 "Action": ["sqs:GetQueueUrl", "sqs:SendMessage"],
                                 "Resource": [{"Fn::GetAtt": [f"{id_}Queue", "Arn"]} for id_ in ids],
+                            },
+                            {
+                                # The watchdog drains dead letter queues
+                                "Effect": "Allow",
+                                "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage"],
+                                "Resource": [{"Fn::GetAtt": [f"{id_}DeadLetterQueue", "Arn"]} for id_ in ids],
+                            },
+                            {
+                                # And asks ECS why a worker stopped, or stops one stuck on a run that's over
+                                "Effect": "Allow",
+                                "Action": ["ecs:DescribeTasks", "ecs:StopTask"],
+                                "Resource": _sub(
+                                    "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*"
+                                ),
                             },
                             {
                                 "Effect": "Allow",
@@ -1190,7 +1353,7 @@ def build_template(
                 "Role": {"Fn::GetAtt": ["SchedulerRole", "Arn"]},
                 "Timeout": 60,
                 "MemorySize": 1024,
-                "Environment": {"Variables": env},
+                "Environment": {"Variables": env | {"TASKBIRD_SCHEDULES": "1" if schedules else "0"}},
                 "LoggingConfig": {"LogGroup": {"Ref": "SchedulerLogGroup"}},
             },
         },
@@ -1198,7 +1361,8 @@ def build_template(
             "Type": "AWS::Events::Rule",
             "Properties": {
                 "ScheduleExpression": "rate(1 minute)",
-                "State": "ENABLED" if schedules else "DISABLED",
+                # Even without schedules: the watchdog runs on every invocation
+                "State": "ENABLED",
                 "Targets": [{"Id": "scheduler", "Arn": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}],
             },
         },

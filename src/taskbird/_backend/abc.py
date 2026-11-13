@@ -9,10 +9,17 @@ a queue per pool and a run store.
 
 Environment variables are separate from the Backend: they can be set before
 anything is deployed, so tasks have them on their first run.
+
+A run's record is the source of truth for its state, and every change to its
+status is a compare-and-swap (`RunStore.update`), so a worker, the watchdog
+and a cancel request can't overwrite each other.
 """
 
+import os
 import re
+import socket
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,6 +27,7 @@ from typing import BinaryIO
 
 from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
+from taskbird._runs import Heartbeat
 
 
 class BackendError(Exception):
@@ -74,6 +82,16 @@ class Queue(ABC):
     def ack(self, message: Message) -> None:
         """Remove a claimed run from the queue once it has finished."""
 
+    def abandoned(self) -> list[Message]:
+        """Claimed runs whose worker is gone, for the watchdog to recover, e.g. a dead letter queue.
+
+        Each is removed with `discard` once recovered.
+        """
+        return []
+
+    def discard(self, message: Message) -> None:
+        """Remove a message returned by `abandoned`."""
+
 
 class RunStore(ABC):
     """Run history. The stored record is the source of truth for a run's state."""
@@ -85,6 +103,28 @@ class RunStore(ABC):
     @abstractmethod
     def get(self, run_id: str) -> TaskRun | None:
         """Fetch a run record."""
+
+    @abstractmethod
+    def update(self, run_id: str, change: Callable[[TaskRun], TaskRun | None]) -> tuple[TaskRun | None, bool]:
+        """Change a run's record atomically: `change` is given the stored record and returns its
+        replacement, or None to leave it as it is.
+
+        `change` is called again with the newer record if another writer got
+        there first. Returns the record as it now is (None if there isn't one),
+        and whether `change` replaced it.
+        """
+
+    @abstractmethod
+    def put_heartbeat(self, heartbeat: Heartbeat) -> None:
+        """Create or overwrite a running run's heartbeat."""
+
+    @abstractmethod
+    def delete_heartbeat(self, run_id: str) -> None:
+        """Remove a run's heartbeat, if it has one."""
+
+    @abstractmethod
+    def heartbeats(self) -> list[Heartbeat]:
+        """Every heartbeat: the runs workers say they're running."""
 
     @abstractmethod
     def put_log(self, run_id: str, text: str) -> None:
@@ -171,6 +211,12 @@ class EnvStore(ABC):
 class Backend(ABC):
     """The I/O a deployment target provides."""
 
+    # How often a worker running a task writes its heartbeat, and checks whether its run was ended
+    # from outside, e.g. cancelled, in seconds
+    heartbeat_interval: float = 20.0
+    # How often a running task's log is saved, in seconds. Output since the last save is lost if its worker dies
+    log_interval: float = 5.0
+
     @abstractmethod
     def queue(self, pool_name: str) -> Queue:
         """The queue for a pool."""
@@ -195,3 +241,22 @@ class Backend(ABC):
     def running(self):
         """Held while a worker executes a run, e.g. to protect it from scale-in."""
         yield
+
+    def leave_running(self) -> None:
+        """Undo `running()` for a worker that's about to exit without leaving it."""
+
+    def worker_id(self) -> str:
+        """Which worker this process is, as recorded in its heartbeats."""
+        return f"{socket.gethostname()}:{os.getpid()}"
+
+    def worker_gone(self, heartbeat: Heartbeat, now: datetime) -> str | None:
+        """Why the worker that wrote `heartbeat` has stopped, or None if it may still be running.
+
+        By default, a worker is gone once it's missed a few heartbeats.
+        """
+        if now - heartbeat.beat_at > timedelta(seconds=6 * self.heartbeat_interval):
+            return f"it stopped sending heartbeats at {heartbeat.beat_at:%H:%M:%S} UTC"
+        return None
+
+    def stop_worker(self, worker: str, reason: str) -> None:
+        """Stop the worker with this id, if it's still running. Does nothing where it can't."""

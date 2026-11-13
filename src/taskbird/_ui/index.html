@@ -54,6 +54,7 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--border); }
   .dot.succeeded { background: var(--ok); } .dot.failed { background: var(--fail); }
   .dot.running { background: var(--run); animation: pulse 1.2s infinite; } .dot.queued { background: var(--queued); }
+  .dot.cancelled { background: none; border: 1.5px solid var(--queued); }
   @keyframes pulse { 50% { opacity: .35; } }
   .stats { display: flex; gap: 10px; margin-bottom: 16px; }
   .stat { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; cursor: pointer; }
@@ -151,7 +152,7 @@
 </main>
 <script>
 const POLL_MS = 5000;
-const TERMINAL = new Set(["succeeded", "failed"]);
+const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
 // files: run id -> { attachments, final }
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
@@ -459,6 +460,8 @@ function renderStats() {
     ["running", "Running", count("running")],
     ["queued", "Queued", count("queued")],
   ];
+  // Rare, so only shown when there are some
+  if (count("cancelled") || state.status === "cancelled") stats.push(["cancelled", "Cancelled", count("cancelled")]);
   // Only runs on a priced worker (deployed ones) have a cost. Every attempt cost something
   const priced = shown.flatMap((row) => row.attempts).filter((r) => r.cost !== null && r.cost !== undefined);
   const cost = priced.length ? el("div", {
@@ -525,12 +528,16 @@ function detailRow(row, retriesById) {
       links && run.retry_of ? [el("dt", {}, "Retry of"), el("dd", {}, runLink(run.retry_of))] : null,
       retriedAs ? [el("dt", {}, "Retried as"), el("dd", {}, runLink(retriedAs.run_id))] : null),
     hasInputs ? [el("div", { class: "log-label" }, "Inputs"), el("pre", { class: "log" }, JSON.stringify(run.inputs, null, 2))] : null,
-    task ? el("div", { class: "detail-actions" },
-      el("button", {
+    task || !TERMINAL.has(run.status) ? el("div", { class: "detail-actions" },
+      task ? el("button", {
         title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a new run with these inputs",
         disabled: notDeployed(),
         onclick: (e) => task.params.length ? askInputs(run.pool, task, run.inputs ?? {}) : runNow(run.pool, task.name, e.target),
-      }, task.params.length ? "Run again…" : "Run again")) : null,
+      }, task.params.length ? "Run again…" : "Run again") : null,
+      !TERMINAL.has(run.status) ? el("button", {
+        title: run.status === "queued" ? "Don't start this run" : "Stop this run's task, by restarting its worker",
+        onclick: (e) => { e.stopPropagation(); cancelRun(run, e.target); },
+      }, "Cancel run") : null) : null,
     filesBlock(run),
     logBlock(run)));
 }
@@ -767,6 +774,23 @@ async function runNow(pool, task, button, inputs = {}) {
   } catch (e) {
     setStatus(`Couldn't queue ${task}: ${e.message}`, true);
   } finally {
+    button.disabled = false;
+  }
+}
+
+async function cancelRun(run, button) {
+  if (!confirm(`Cancel ${run.pool}.${run.task} (${run.run_id})? It won't be retried, and its failure handler isn't called.`)) return;
+  button.disabled = true;
+  try {
+    await api(`/api/runs/${run.run_id}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: state.env }),
+    });
+    setStatus(`Cancelled ${run.task}`);
+    await refresh();
+  } catch (e) {
+    setStatus(`Couldn't cancel ${run.task}: ${e.message}`, true);
     button.disabled = false;
   }
 }

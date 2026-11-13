@@ -2,36 +2,57 @@
 
 Files (rather than in-memory lists) let several `taskbird start` processes and
 `taskbird enqueue` share queues, the same way they do in the cloud.
+
+A worker is its process id. Workers on one machine can tell whether another's
+process is still running, so a run's worker is gone as soon as its process is.
 """
 
+import fcntl
 import json
 import os
 import shutil
+import signal
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
 from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
-from taskbird._runs import run_id_floor, utcnow
+from taskbird._runs import Heartbeat, run_id_floor, utcnow
 
 from .abc import Backend, EnvStore, Message, PoolStatus, Queue, RunStore, Var, check_var_name
 
 
 def _atomic_write(path: Path, text: str):
-    tmp = path.with_name(path.name + ".tmp")
+    # Named for the writing thread too: a worker's heartbeat and the watchdog can write the same path at once
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     tmp.write_text(text)
     tmp.replace(path)
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this id is running on this machine."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # someone else's process
+    return True
 
 
 class DirQueue(Queue):
     """A queue backed by a directory. Workers claim a run by renaming its file.
 
     Delayed runs wait in `delayed/`, named for when they're due, and move to
-    `pending/` once they are.
+    `pending/` once they are. Claimed runs are renamed to <run_id>.<pid>.json,
+    so a run whose worker process is gone can be found and recovered.
     """
 
     def __init__(self, root: Path, poll_interval: float = 0.25):
@@ -69,7 +90,7 @@ class DirQueue(Queue):
             self._release_due()
             # uuid7 run ids sort by creation time, so this is FIFO
             for path in sorted(self.pending.glob("*.json")):
-                claimed = self.claimed / path.name
+                claimed = self.claimed / f"{path.stem}.{os.getpid()}.json"
                 try:
                     path.rename(claimed)
                 except FileNotFoundError:
@@ -80,6 +101,22 @@ class DirQueue(Queue):
             time.sleep(self.poll_interval)
 
     def ack(self, message: Message) -> None:
+        Path(message.receipt).unlink(missing_ok=True)
+
+    def abandoned(self) -> list[Message]:
+        found = []
+        for path in sorted(self.claimed.glob("*.json")):
+            _, _, pid = path.stem.partition(".")
+            # Claimed before workers recorded their pid: nothing can say it's still running
+            if pid and pid_alive(int(pid)):
+                continue
+            try:
+                found.append(Message(TaskRun.from_json(path.read_text()), str(path)))
+            except FileNotFoundError:
+                continue  # acked meanwhile
+        return found
+
+    def discard(self, message: Message) -> None:
         Path(message.receipt).unlink(missing_ok=True)
 
     def counts(self) -> tuple[int, int]:
@@ -94,6 +131,18 @@ class DirRunStore(RunStore):
     def __init__(self, root: Path):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self.heartbeat_dir = root / "heartbeats"
+        self.heartbeat_dir.mkdir(exist_ok=True)
+
+    @contextmanager
+    def _locked(self):
+        """Held while a record is read and rewritten. One lock for every run: updates are few and quick."""
+        with open(self.root / ".lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     def put(self, run: TaskRun) -> None:
         _atomic_write(self.root / f"{run.run_id}.json", run.to_json())
@@ -103,6 +152,32 @@ class DirRunStore(RunStore):
             return TaskRun.from_json((self.root / f"{run_id}.json").read_text())
         except FileNotFoundError:
             return None
+
+    def update(self, run_id: str, change: Callable[[TaskRun], TaskRun | None]) -> tuple[TaskRun | None, bool]:
+        with self._locked():
+            run = self.get(run_id)
+            if run is None:
+                return None, False
+            changed = change(run)
+            if changed is None:
+                return run, False
+            self.put(changed)
+            return changed, True
+
+    def put_heartbeat(self, heartbeat: Heartbeat) -> None:
+        _atomic_write(self.heartbeat_dir / f"{heartbeat.run_id}.json", heartbeat.to_json())
+
+    def delete_heartbeat(self, run_id: str) -> None:
+        (self.heartbeat_dir / f"{run_id}.json").unlink(missing_ok=True)
+
+    def heartbeats(self) -> list[Heartbeat]:
+        found = []
+        for path in sorted(self.heartbeat_dir.glob("*.json")):
+            try:
+                found.append(Heartbeat.from_json(path.read_text()))
+            except FileNotFoundError:
+                continue  # the run ended meanwhile
+        return found
 
     def put_log(self, run_id: str, text: str) -> None:
         _atomic_write(self.root / f"{run_id}.log", text)
@@ -211,6 +286,9 @@ class FileEnvStore(EnvStore):
 class LocalBackend(Backend):
     """Everything under one directory, `.taskbird/` in the project root by default."""
 
+    heartbeat_interval = 2.0
+    log_interval = 0.5  # a local file, so cheap to save often
+
     def __init__(self, root: Path):
         self.root = root
         self._run_store = DirRunStore(root / "runs")
@@ -221,6 +299,27 @@ class LocalBackend(Backend):
     @property
     def run_store(self) -> RunStore:
         return self._run_store
+
+    def worker_id(self) -> str:
+        return str(os.getpid())
+
+    def worker_gone(self, heartbeat: Heartbeat, now: datetime) -> str | None:
+        # By process rather than heartbeat age, so a laptop waking from sleep doesn't find every run lost
+        if not heartbeat.worker.isdigit():
+            return super().worker_gone(heartbeat, now)
+        if pid_alive(int(heartbeat.worker)):
+            return None
+        return f"its process ({heartbeat.worker}) exited"
+
+    def stop_worker(self, worker: str, reason: str) -> None:
+        if not worker.isdigit() or int(worker) == os.getpid():
+            # Never this process: a worker running in the watchdog's own process (as in tests) can't be stopped
+            return
+        try:
+            os.kill(int(worker), signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        print(f"Stopped worker process {worker}: {reason}", file=sys.stderr)
 
     def pool_status(self, pools: list[Pool]) -> dict[str, PoolStatus]:
         # Local workers are separate `taskbird start` processes, so only the queues can be counted

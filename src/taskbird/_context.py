@@ -1,6 +1,6 @@
 """The run a worker thread is executing, for the functions tasks call: `attach()` and `enqueue()`.
 
-Set per thread, like log capture, so several pools can run tasks in one
+Set per thread, like log capture, so several workers can run tasks in one
 process. Threads a task starts itself have no current run.
 """
 

@@ -60,6 +60,16 @@ def _check_failure_handler(handler):
     return handler
 
 
+DEFAULT_TIMEOUT = timedelta(hours=12)
+"""How long a run can take unless its pool or task says otherwise, so nothing runs forever by accident."""
+
+
+def _check_timeout(timeout):
+    if timeout is not None and (not isinstance(timeout, timedelta) or timeout <= timedelta(0)):
+        raise ValueError(f"timeout must be a positive timedelta, or None for no limit, got {timeout!r}.")
+    return timeout
+
+
 MAX_RETRY_DELAY = timedelta(minutes=15)
 """The longest wait before a retry: SQS delays a message by at most 15 minutes."""
 
@@ -107,6 +117,7 @@ class Task:
         upstream=None,
         failure_handler: FailureHandler | None = None,
         retries: Retries = Retries(),
+        timeout: timedelta | None = DEFAULT_TIMEOUT,
     ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
@@ -120,6 +131,8 @@ class Task:
         self.failure_handler = failure_handler
         # Its own settings, with any it left out taken from its pool's
         self.retries = retries
+        # How long a run may take before it's stopped and failed; None for no limit
+        self.timeout = timeout
 
     @property
     def qualified_name(self) -> str:
@@ -151,6 +164,8 @@ class Pool:
       fails, e.g. to send an alert. A task's own `failure_handler` replaces it.
     - retries / retry_delay / retry_backoff: defaults for this pool's tasks;
       see `Pool.task()`. A task's own settings replace them.
+    - timeout: how long its tasks' runs may take, unless a task sets its own; see
+      `Pool.task()`. 12 hours by default; None for no limit.
 
     Failure handlers run on a worker in the pool, after the run is recorded as
     failed, with the project's environment variables set, so they can read
@@ -177,6 +192,7 @@ class Pool:
         retries: int = 0,
         retry_delay: timedelta = timedelta(minutes=1),
         retry_backoff: float = 1.0,
+        timeout: timedelta | None = DEFAULT_TIMEOUT,
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -193,6 +209,7 @@ class Pool:
         self.idle_timeout = idle_timeout
         self.failure_handler = _check_failure_handler(failure_handler)
         self.retries = Retries(retries, retry_delay, retry_backoff)
+        self.timeout = _check_timeout(timeout)
         self.tasks = []
         POOLS.append(self)
 
@@ -205,6 +222,7 @@ class Pool:
         retries: int | None = None,
         retry_delay: timedelta | None = None,
         retry_backoff: float | None = None,
+        timeout=...,
     ):
         """A decorator to define a task.
 
@@ -219,12 +237,16 @@ class Pool:
         - retry_delay: how long to wait before the first retry, up to 15 minutes; the pool's (1 minute by default)
         - retry_backoff: what each later wait is multiplied by, e.g. 2.0 doubles it, up to
           15 minutes; the pool's (1.0, the same wait each time, by default)
+        - timeout: how long a run may take, as a timedelta. A run still going after
+          that is stopped, and fails with "Timed out after ..."; it counts as a failed
+          attempt for retries. The pool's (12 hours by default) if not given; None for no limit
         """
         # Checked at definition, so mistakes fail at import rather than in the scheduler
         parsed = make_schedule(schedule, tz)
         _check_failure_handler(failure_handler)
         overrides = {"retries": retries, "delay": retry_delay, "backoff": retry_backoff}
         retry_settings = replace(self.retries, **{k: v for k, v in overrides.items() if v is not None})
+        timeout = self.timeout if timeout is ... else _check_timeout(timeout)
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -253,6 +275,7 @@ class Pool:
                     upstream=upstream,
                     failure_handler=failure_handler or self.failure_handler,
                     retries=retry_settings,
+                    timeout=timeout,
                 )
             )
             return func

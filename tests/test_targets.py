@@ -124,8 +124,11 @@ def test_template_names_the_target_and_can_turn_schedules_off(pools):
     env = on["Resources"]["SchedulerFunction"]["Properties"]["Environment"]["Variables"]
     assert env["TASKBIRD_TARGET"] == "dev"
     assert "TASKBIRD_BACKEND" not in env
+    # The Lambda still runs every minute without schedules, for the watchdog; it just doesn't schedule
     assert on["Resources"]["SchedulerRule"]["Properties"]["State"] == "ENABLED"
-    assert off["Resources"]["SchedulerRule"]["Properties"]["State"] == "DISABLED"
+    assert off["Resources"]["SchedulerRule"]["Properties"]["State"] == "ENABLED"
+    assert env["TASKBIRD_SCHEDULES"] == "1"
+    assert off["Resources"]["SchedulerFunction"]["Properties"]["Environment"]["Variables"]["TASKBIRD_SCHEDULES"] == "0"
 
 
 @pytest.fixture
