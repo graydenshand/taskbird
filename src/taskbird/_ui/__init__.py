@@ -11,6 +11,9 @@ fetches records that are new or still queued / running.
 Every target is available as an environment to switch between, starting with
 the one `--target` picked; API requests say which with `target`.
 
+Pools report their current status (workers, queued and in progress runs)
+from the backend on each refresh; their history is left to the cloud console.
+
 Environment variables can be listed, set and deleted, but the API never returns a secret's value.
 
 Attachments are always served as downloads, never rendered: an HTML file a
@@ -35,7 +38,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment, check_attachment_name
 from taskbird._backend import deployment, make_backend, make_env_store
-from taskbird._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
+from taskbird._backend.abc import Backend, BackendError, EnvStore, PoolStatus, Var, check_var_name
 from taskbird._inputs import InputError, params
 from taskbird._runs import TERMINAL, utcnow
 from taskbird._scheduler import describe_schedule, enqueue, find_task
@@ -130,6 +133,16 @@ def _attachment_json(attachment: Attachment) -> dict:
         "name": attachment.name,
         "size": attachment.size,
         "updated_at": attachment.updated_at.isoformat() if attachment.updated_at else None,
+    }
+
+
+def _pool_status_json(status: PoolStatus) -> dict:
+    return {
+        "queued": status.queued,
+        "in_progress": status.in_progress,
+        "workers": status.workers,
+        "desired_workers": status.desired_workers,
+        "metrics_url": status.metrics_url,
     }
 
 
@@ -286,6 +299,9 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 elif url.path == "/api/vars":
                     found = app.envs.env_store(target).list()
                     self._json(HTTPStatus.OK, {"vars": [_var_json(var) for var in found]})
+                elif url.path == "/api/pools":
+                    found = app.envs.runs(target).backend.pool_status(app.project.pools)
+                    self._json(HTTPStatus.OK, {"pools": {name: _pool_status_json(s) for name, s in found.items()}})
                 elif url.path == "/api/runs":
                     hours = float(query.get("hours", [DEFAULT_HOURS])[0])
                     limit = min(int(query.get("limit", [DEFAULT_LIMIT])[0]), MAX_LIMIT)

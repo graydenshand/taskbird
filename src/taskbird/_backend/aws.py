@@ -62,6 +62,7 @@ from .abc import (
     Deployment,
     EnvStore,
     Message,
+    PoolStatus,
     Queue,
     RunStore,
     Var,
@@ -348,6 +349,36 @@ class AWSBackend(Backend):
             yield
         finally:
             _set_task_protection(agent, False)
+
+    def pool_status(self, pools: list[Pool]) -> dict[str, PoolStatus]:
+        names = [pool.pool_name for pool in pools]
+        services = {}
+        with _aws_errors():
+            for i in range(0, len(names), 10):  # describe_services takes at most 10
+                found = self.ecs.describe_services(cluster=self.stack, services=names[i : i + 10])
+                services.update({s["serviceName"]: s for s in found["services"] if s["status"] == "ACTIVE"})
+            region = self.ecs.meta.region_name
+            statuses = {}
+            for name, service in services.items():
+                try:
+                    queue = self.queue(name)
+                except DeployError:
+                    continue  # the service exists but its queue doesn't: mid deploy
+                attributes = self.sqs.get_queue_attributes(
+                    QueueUrl=queue.url,
+                    AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"],
+                )["Attributes"]
+                statuses[name] = PoolStatus(
+                    queued=int(attributes["ApproximateNumberOfMessages"]),
+                    in_progress=int(attributes["ApproximateNumberOfMessagesNotVisible"]),
+                    workers=service["runningCount"],
+                    desired_workers=service["desiredCount"],
+                    metrics_url=(
+                        f"https://{region}.console.aws.amazon.com/ecs/v2/clusters/{self.stack}"
+                        f"/services/{name}/health?region={region}"
+                    ),
+                )
+        return statuses
 
     def hourly_price(self, pool: Pool) -> float | None:
         # Only a worker knows its own architecture (the image's), and only in Fargate is it priced so

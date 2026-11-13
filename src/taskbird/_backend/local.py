@@ -14,11 +14,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from taskbird import TaskRun
+from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
 from taskbird._runs import run_id_floor, utcnow
 
-from .abc import Backend, EnvStore, Message, Queue, RunStore, Var, check_var_name
+from .abc import Backend, EnvStore, Message, PoolStatus, Queue, RunStore, Var, check_var_name
 
 
 def _atomic_write(path: Path, text: str):
@@ -57,6 +57,10 @@ class DirQueue(Queue):
 
     def ack(self, message: Message) -> None:
         Path(message.receipt).unlink(missing_ok=True)
+
+    def counts(self) -> tuple[int, int]:
+        """How many runs are pending, and claimed."""
+        return sum(1 for _ in self.pending.glob("*.json")), sum(1 for _ in self.claimed.glob("*.json"))
 
 
 class DirRunStore(RunStore):
@@ -187,9 +191,17 @@ class LocalBackend(Backend):
         self.root = root
         self._run_store = DirRunStore(root / "runs")
 
-    def queue(self, pool_name: str) -> Queue:
+    def queue(self, pool_name: str) -> DirQueue:
         return DirQueue(self.root / "queues" / pool_name)
 
     @property
     def run_store(self) -> RunStore:
         return self._run_store
+
+    def pool_status(self, pools: list[Pool]) -> dict[str, PoolStatus]:
+        # Local workers are separate `taskbird start` processes, so only the queues can be counted
+        found = {}
+        for pool in pools:
+            queued, in_progress = self.queue(pool.pool_name).counts()
+            found[pool.pool_name] = PoolStatus(queued=queued, in_progress=in_progress)
+        return found

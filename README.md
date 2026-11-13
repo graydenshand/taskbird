@@ -98,6 +98,10 @@ Use the built in user interface to view run history and manage the project.
 taskbird ui
 ```
 
+Under each pool, the UI shows what it's doing right now: its running workers (and any autoscaling is starting or
+stopping), and its queued and in progress runs. Locally, only the queue is counted. For a deployed pool, the
+"metrics" link opens its ECS service in the AWS console, which graphs its history.
+
 For deployed runs, the UI shows an estimated cost: the run's duration at its worker's Fargate price, based on the
 pool's `cpu` and `memory` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
 run counts. It leaves out time workers spend idle (e.g. with `min_workers >= 1`), the scheduler Lambda, S3, SQS and

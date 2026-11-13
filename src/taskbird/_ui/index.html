@@ -39,6 +39,9 @@
   .pool-head.selected { background: var(--hover); outline: 1px solid var(--border); }
   .pool-head h2 { margin: 0; }
   .pool-meta { font-size: 12px; color: var(--muted); margin: -2px 8px 6px; }
+  .pool-status { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pool-status a { color: var(--muted); }
+  .pool-status .dot { width: 6px; height: 6px; }
   .tag { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px dashed var(--border); border-radius: 999px; padding: 0 7px; font-family: system-ui, sans-serif; text-transform: none; letter-spacing: 0; }
   .task.deleted .name { color: var(--muted); }
   td .tag { margin-left: 8px; }
@@ -146,8 +149,9 @@ const TERMINAL = new Set(["succeeded", "failed"]);
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
 // env: the target shown; deployment: its /api/deployment answer (cloud targets only)
 // vars: the env's environment variables (secret values never leave the server), null until loaded
+// poolStatus: pool name -> its current workers and queue, from /api/pools (missing if not deployed)
 const state = {
-  project: null, env: null, deployment: null, runs: [], status: null, pool: null, task: null,
+  project: null, env: null, deployment: null, runs: [], poolStatus: {}, status: null, pool: null, task: null,
   open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null,
 };
 const DEPLOY_POLL_MS = 30000;
@@ -232,6 +236,27 @@ function sidebarPools() {
   return pools;
 }
 
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** A pool's live status line: workers (and where autoscaling is taking them), queued and in progress runs. */
+function poolStatusLine(name) {
+  const s = state.poolStatus[name];
+  if (!s) return null;
+  const parts = [];
+  if (s.workers !== null) {
+    const change = s.desired_workers > s.workers ? ` (starting ${s.desired_workers - s.workers})`
+      : s.desired_workers < s.workers ? ` (stopping ${s.workers - s.desired_workers})` : "";
+    parts.push(plural(s.workers, "worker") + change);
+  }
+  if (s.queued !== null) parts.push(`${s.queued} queued`);
+  if (s.in_progress !== null) parts.push(`${s.in_progress} in progress`);
+  const busy = s.workers > 0 || s.in_progress > 0;
+  return el("div", { class: "pool-meta pool-status", title: "Right now; queue counts are approximate in the cloud" },
+    el("span", { class: `dot ${busy ? "running" : ""}` }),
+    parts.join(" · "),
+    s.metrics_url ? el("a", { href: s.metrics_url, target: "_blank", rel: "noopener", title: "Worker and queue history in the AWS console" }, "metrics ↗") : null);
+}
+
 const poolDeleted = (poolName) => !state.project.pools.some((pool) => pool.name === poolName);
 const taskDeleted = (poolName, taskName) =>
   !state.project.pools.some((pool) => pool.name === poolName && pool.tasks.some((task) => task.name === taskName));
@@ -253,6 +278,7 @@ function renderPools() {
       pool.deleted ? deletedTag("No longer defined by the app; known from its runs") : null),
     pool.deleted ? null : el("div", { class: "pool-meta" },
       `${pool.cpu} vCPU · ${pool.memory} GB · ${pool.min_workers}–${pool.max_workers} workers`),
+    pool.deleted ? null : poolStatusLine(pool.name),
     pool.tasks.map((task) => {
       const key = taskKey(pool.name, task.name);
       const last = latest[key];
@@ -577,10 +603,16 @@ async function refreshDeployment() {
 async function refresh() {
   const env = state.env;
   try {
-    let runs = [];
-    if (!notDeployed()) ({ runs } = await api(withEnv(`/api/runs?hours=${$("window").value}`)));
+    let runs = [], pools = {};
+    if (!notDeployed()) {
+      // Pool status is extra: if it can't be read, still show the runs
+      [{ runs }, { pools }] = await Promise.all([
+        api(withEnv(`/api/runs?hours=${$("window").value}`)),
+        api(withEnv("/api/pools")).catch(() => ({ pools: {} })),
+      ]);
+    }
     if (env !== state.env) return;  // switched while this was loading
-    state.runs = runs;
+    Object.assign(state, { runs, poolStatus: pools });
     await loadOpenLogs();
     render();
     setStatus(`Updated ${new Date().toLocaleTimeString()}`);
@@ -596,7 +628,7 @@ async function switchEnv(env) {
   url.searchParams.set("env", env);
   history.replaceState(null, "", url);
   // Runs and logs belong to one environment; filters carry over
-  Object.assign(state, { deployment: null, runs: [], open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null });
+  Object.assign(state, { deployment: null, runs: [], poolStatus: {}, open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null });
   render();
   renderDeployment();
   renderVars();

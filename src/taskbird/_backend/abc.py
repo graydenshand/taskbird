@@ -48,6 +48,17 @@ class Deployment:
     source: str | None = None  # source_fingerprint() of the deployed code
 
 
+@dataclass(frozen=True)
+class PoolStatus:
+    """What a pool is doing right now. None for anything the backend can't tell."""
+
+    queued: int | None = None  # waiting for a worker
+    in_progress: int | None = None  # claimed by a worker
+    workers: int | None = None  # running
+    desired_workers: int | None = None  # what autoscaling is heading for
+    metrics_url: str | None = None  # where to see its history, e.g. a cloud console
+
+
 class Queue(ABC):
     """A queue of task runs for one pool."""
 
@@ -168,6 +179,10 @@ class Backend(ABC):
     @abstractmethod
     def run_store(self) -> RunStore:
         """The run history store."""
+
+    def pool_status(self, pools: list[Pool]) -> dict[str, PoolStatus]:
+        """Each pool's current status, by name. Pools that aren't deployed are left out."""
+        return {}
 
     def hourly_price(self, pool: Pool) -> float | None:
         """Estimated USD per hour for one of `pool`'s workers, where this process runs; None if unknown."""
