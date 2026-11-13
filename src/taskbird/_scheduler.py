@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from taskbird import Pool, Task, TaskRun
 from taskbird._backend.abc import Backend
+from taskbird._inputs import check_inputs
 from taskbird._runs import utcnow
 
 
@@ -47,11 +48,18 @@ def due_at(task: Task, since: datetime, now: datetime) -> datetime | None:
     return None
 
 
-def enqueue(backend: Backend, pool: Pool, task_name: str, triggered_by: str | None = None) -> TaskRun:
-    """Queue a run of a task right away, outside its schedule."""
-    pool.get_task(task_name)  # KeyError for unknown tasks, before anything is written
+def enqueue(
+    backend: Backend,
+    pool: Pool,
+    task_name: str,
+    triggered_by: str | None = None,
+    inputs: dict | None = None,
+) -> TaskRun:
+    """Queue a run of a task right away, outside its schedule, with `inputs` as its keyword arguments."""
+    # KeyError for unknown tasks and InputError for bad inputs, before anything is written
+    inputs = check_inputs(pool.get_task(task_name), inputs or {})
     queue = backend.queue(pool.pool_name)
-    run = TaskRun.new(pool.pool_name, task_name, utcnow(), triggered_by)
+    run = TaskRun.new(pool.pool_name, task_name, utcnow(), triggered_by, inputs)
     backend.run_store.put(run)
     queue.put(run)
     backend.wake(pool, 1)

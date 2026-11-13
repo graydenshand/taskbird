@@ -36,6 +36,7 @@ from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment, check_attachment_name
 from taskbird._backend import deployment, make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, Var, check_var_name
+from taskbird._inputs import InputError, params
 from taskbird._runs import TERMINAL, utcnow
 from taskbird._scheduler import describe_schedule, enqueue, find_task
 from taskbird._source import source_fingerprint
@@ -114,7 +115,9 @@ def _pool_json(pool: Pool) -> dict:
         "memory": pool.memory,
         "min_workers": pool.min_workers,
         "max_workers": pool.max_workers,
-        "tasks": [{"name": task.name, "schedule": describe_schedule(task)} for task in pool.tasks],
+        "tasks": [
+            {"name": task.name, "schedule": describe_schedule(task), "params": params(task)} for task in pool.tasks
+        ],
     }
 
 
@@ -305,6 +308,8 @@ def make_handler(app: App, allowed_hosts: set[str]):
             """Run `action`, answering with the error it raises, if any."""
             try:
                 action()
+            except InputError as e:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
             except ValueError, KeyError, TypeError:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": bad_request})
             except LookupError as e:
@@ -335,8 +340,11 @@ def make_handler(app: App, allowed_hosts: set[str]):
             def enqueue_task():
                 request = body()
                 pool, task = find_task(app.project.pools, request["task"])
+                inputs = request.get("inputs", {})
+                if not isinstance(inputs, dict):
+                    raise TypeError
                 env = app.envs.runs(request.get("target", app.project.target.name))
-                self._json(HTTPStatus.CREATED, _run_json(enqueue(env.backend, pool, task.name)))
+                self._json(HTTPStatus.CREATED, _run_json(enqueue(env.backend, pool, task.name, inputs=inputs)))
 
             def set_var():
                 request = body()
@@ -347,7 +355,10 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 self._json(HTTPStatus.CREATED, {"name": name})
 
             if path == "/api/enqueue":
-                self._errors(enqueue_task, 'Expected {task}, e.g. {"task": "default.hello"}.')
+                self._errors(
+                    enqueue_task,
+                    'Expected {task, inputs?}, e.g. {"task": "default.ingest", "inputs": {"path": "a.csv"}}.',
+                )
             elif path == "/api/vars":
                 self._errors(
                     set_var,

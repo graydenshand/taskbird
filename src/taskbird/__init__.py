@@ -32,14 +32,16 @@ def daily_report():
 ```
 """
 
+import inspect
 import re
 from datetime import timedelta
 
 from ._attachments import attach
 from ._enqueue import enqueue
+from ._inputs import InputError
 from ._runs import Status, TaskRun
 
-__all__ = ["POOLS", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
+__all__ = ["POOLS", "InputError", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
 
 
 class Task:
@@ -125,6 +127,14 @@ class Pool:
                 upstream = next((task for pool in POOLS for task in pool.tasks if task.func is run_after), None)
                 if upstream is None:
                     raise ValueError(f"run_after for {func.__name__!r} must be a task function, got {run_after!r}.")
+            # Scheduled and run_after runs have no inputs, so every parameter needs a default
+            if run_every is not None or run_once is not None or run_after is not None:
+                try:
+                    inspect.signature(func).bind()
+                except TypeError as e:
+                    raise ValueError(
+                        f"Task {func.__name__!r} is scheduled, so its parameters need defaults: {e}."
+                    ) from e
             self.tasks.append(
                 Task(
                     func,

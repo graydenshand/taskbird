@@ -35,12 +35,13 @@ class Worker:
             # The log is saved before the final status, so a finished run's log is complete
             with capture(lambda text: self.run_store.put_log(run.run_id, text)) as log:
                 try:
-                    # Inside the try: a task renamed or removed since the run was queued, or
-                    # variables that can't be loaded, fail the run with the reason in its log
+                    # Inside the try: a task renamed or removed since the run was queued, inputs its
+                    # parameters no longer match, or variables that can't be loaded, fail the run
+                    # with the reason in its log
                     if self.env is not None:
                         _env.apply(self.env.values())
                     with running(RunContext(run.run_id, self.backend, self.pools)):
-                        self.pool.get_task(run.task).func()
+                        self.pool.get_task(run.task).func(**run.inputs)
                 except Exception:  # noqa: BLE001
                     error = traceback.format_exc()
                     log.write(error)

@@ -1,3 +1,4 @@
+import json
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from taskbird._config import (
     resolve_target,
 )
 from taskbird._images import ImageError
+from taskbird._inputs import InputError
 from taskbird._scheduler import Scheduler, describe_schedule, find_task
 from taskbird._scheduler import enqueue as enqueue_run
 from taskbird._worker import Worker
@@ -131,20 +133,59 @@ def tasks(project: Project):
         click.echo(f"{name:<{width}}  {trigger}")
 
 
+def _parse_inputs(pairs: tuple[str, ...], raw_json: str | None) -> dict:
+    """--input KEY=VALUE pairs, as strings, merged with a --json object."""
+    inputs = {}
+    if raw_json is not None:
+        try:
+            inputs = json.loads(sys.stdin.read() if raw_json == "-" else raw_json)
+        except json.JSONDecodeError as e:
+            raise click.BadParameter(f"not valid JSON: {e}", param_hint="--json") from e
+        if not isinstance(inputs, dict):
+            raise click.BadParameter("must be a JSON object", param_hint="--json")
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise click.BadParameter(f"expected KEY=VALUE, got {pair!r}", param_hint="--input")
+        if key in inputs:
+            raise click.BadParameter(f"{key!r} is given more than once", param_hint="--input")
+        inputs[key] = value
+    return inputs
+
+
 @cli.command()
 @click.argument("task_ref", metavar="POOL.TASK")
+@click.option(
+    "-i",
+    "--input",
+    "pairs",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help="An input for the task, passed as a string keyword argument. Repeatable.",
+)
+@click.option(
+    "--json",
+    "raw_json",
+    metavar="OBJECT",
+    help="Inputs as a JSON object, for values that aren't strings. '-' reads it from stdin.",
+)
 @click.pass_obj
-def enqueue(project: Project, task_ref: str):
+def enqueue(project: Project, task_ref: str, pairs: tuple[str, ...], raw_json: str | None):
     """Add a run of a task to its pool's queue, outside its schedule.
 
     Name the task as <pool>.<task>, or just <task> if only one pool has it.
+    Inputs are passed to the task function as keyword arguments, e.g.
+    `taskbird enqueue ingest -i path=data/2026-11.csv`.
     """
     try:
         pool, task = find_task(project.pools, task_ref)
     except LookupError as e:
         raise click.UsageError(str(e)) from e
+    inputs = _parse_inputs(pairs, raw_json)
     try:
-        run = enqueue_run(project.backend, pool, task.name)
+        run = enqueue_run(project.backend, pool, task.name, inputs=inputs)
+    except InputError as e:
+        raise click.UsageError(str(e)) from e
     except BackendError as e:
         raise click.ClickException(str(e)) from e
     click.echo(f"Queued {task.qualified_name} as {run.run_id}")

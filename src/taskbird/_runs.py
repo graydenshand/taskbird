@@ -6,7 +6,7 @@ backend has to serialize it - even the local one.
 
 import json
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -50,9 +50,19 @@ class TaskRun:
     finished_at: datetime | None = None
     error: str | None = None
     triggered_by: str | None = None  # the run that queued this one, by run_after or enqueue()
+    # Keyword arguments for the task function, as JSON values. Records from
+    # before inputs existed have none, so they default to empty.
+    inputs: dict = field(default_factory=dict)
 
     @classmethod
-    def new(cls, pool: str, task: str, scheduled_for: datetime, triggered_by: str | None = None) -> TaskRun:
+    def new(
+        cls,
+        pool: str,
+        task: str,
+        scheduled_for: datetime,
+        triggered_by: str | None = None,
+        inputs: dict | None = None,
+    ) -> TaskRun:
         """A freshly queued run. uuid7 ids sort by creation time."""
         return cls(
             run_id=str(uuid.uuid7()),
@@ -62,6 +72,7 @@ class TaskRun:
             scheduled_for=scheduled_for,
             queued_at=utcnow(),
             triggered_by=triggered_by,
+            inputs=inputs or {},
         )
 
     def started(self) -> TaskRun:

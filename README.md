@@ -1,15 +1,94 @@
 # taskbird
 
-The easy orchestrator for Python.
+Taskbird provides a simple and affordable way to run Python tasks in the cloud. Built on serverless technologies, you pay only for what you use, with a low monthly overhead.
 
-Demo project ideas:
+Use cases:
 
-- News aggregator (weekly summary of news)
-- Real estate report (monthly summary of new listings)
-- Daily inspiration
-- Ingest a data source that updates regularly (eg. weather, economic, sports)
-- Run / train a model - predict sports winners
-- Image / video processing
+- Data pipelines: scheduled or event driven task execution for data processing
+- Async web: offload long running work from a web server
+- Resource heavy tasks: a remote environment for tasks too large for your PC
+
+## How it works
+
+### Pools
+
+A taskbird `Pool` is an autoscaling worker group that consumes tasks from a queue. You can select the minimum and maximum number of workers, and the CPU/Memory each worker uses.
+
+```python
+import taskbird
+
+pool = taskbird.Pool("default")
+```
+
+### Tasks
+
+Tasks are python functions that run on a Pool.
+
+```python
+# Run on an interval
+@pool.task(run_every=timedelta(hours=1))
+def ping():
+    print("ping")
+
+# Run after another task
+@pool.task(run_after=ping)
+def pong():
+    print("pong")
+
+# Run once at a specific time
+@pool.task(run_once=datetime(2028, 1, 1, 0, 0))
+def happy_new_year():
+    print("Happy new year!")
+
+# Don't schedule, manual triggers only
+@pool.task()
+def manual_only():
+    print("This task only runs when queued by hand.")
+```
+
+### Running locally
+
+You can run a worker locally, with or without a scheduler.
+
+```sh
+taskbird start [--with-scheduler]
+```
+
+### Deployment
+
+To deploy the project, add a target definition to the project's pyproject.toml file
+and run the deploy command.
+
+```toml
+[tool.taskbird.targets.prod]
+backend = "aws"
+```
+
+```sh
+taskbird --taret prod deploy
+```
+
+You can also configure environment variables for the workers.
+
+```sh
+taskbird --target prod env set DATABASE_URL
+taskbird --target prod env set ENVIRONMENT --plain prod
+```
+
+### UI
+
+Use the built in user interface to view run history and manage the project.
+
+```sh
+taskbird ui
+```
+
+### Enqueue runs externally
+
+```sh
+taskbird enqueue happy_new_year
+taskbird enqueue ingest --input path=data/2026-11.csv  # with inputs
+```
 
 ## When to use `run_after`
 
@@ -55,13 +134,13 @@ gpu = taskbird.Pool("gpu", cpu=4, memory=16)
 
 
 @gpu.task()
-def transcribe_new_videos(): ...
+def transcribe(video_id: str): ...
 
 
 @small.task(run_every=timedelta(minutes=10))
 def check_for_new_videos():
-    if new_videos():
-        taskbird.enqueue(transcribe_new_videos)
+    for video_id in new_videos():
+        taskbird.enqueue(transcribe, video_id=video_id)
 ```
 
 Inside a task, the run is queued straight away, so it runs even if the calling task fails
@@ -71,6 +150,42 @@ else `local`.
 
 Prefer `run_after` when one task should always follow another: it's declared up front,
 so `taskbird tasks` shows it. The advice above about pipelines applies to `enqueue()` too.
+
+## Task inputs
+
+A run can pass keyword arguments to its task, so a run can be about one specific thing:
+one file to ingest, one user's export, one video to transcribe.
+
+```python
+@pool.task()
+def ingest(path: str, overwrite: bool = False): ...
+```
+
+```python
+taskbird.enqueue(ingest, path="s3://bucket/2026-11.csv", overwrite=True)
+```
+
+```sh
+taskbird enqueue ingest --input path=s3://bucket/2026-11.csv   # string values
+taskbird enqueue ingest --json '{"path": "s3://bucket/2026-11.csv", "overwrite": true}'
+echo '{"path": "..."}' | taskbird enqueue ingest --json -
+```
+
+In `taskbird ui`, the Run button asks for a task's inputs, and each run shows the inputs
+it ran with and can be run again with them.
+
+Inputs are checked when the run is queued, so a mistake is reported to whoever queued it:
+
+- They must match the function's parameters.
+- They must be JSON values: strings, numbers, booleans, `None`, and lists and dicts of them.
+  The task gets them back as JSON would return them, so a tuple arrives as a list.
+- They're limited to 16 KB in all. For larger data, pass a reference such as a path or key.
+
+Scheduled and `run_after` runs have no inputs, so those tasks must give every parameter
+a default.
+
+Inputs are stored in plain text in the run's history, so don't put credentials in them.
+Use [environment variables](#environment-variables) for those.
 
 ## Attachments
 

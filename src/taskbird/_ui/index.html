@@ -102,6 +102,14 @@
   form.var-form input[name=name] { font-family: var(--mono); font-size: 13px; }
   form.var-form .row { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
   form.var-form label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; width: min(480px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgb(0 0 0 / .3); }
+  dialog h2 { margin: 0 0 4px; font-size: 15px; font-family: var(--mono); }
+  dialog p { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+  dialog textarea { width: 100%; box-sizing: border-box; min-height: 140px; font-family: var(--mono); font-size: 12px; padding: 8px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; resize: vertical; }
+  dialog .error { color: var(--fail); font-size: 12px; min-height: 1em; margin: 4px 0; }
+  dialog .row { display: flex; justify-content: flex-end; gap: 6px; }
+  .detail-actions { margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -255,7 +263,7 @@ function renderPools() {
           el("div", { class: "sched" }, task.deleted ? "no longer defined" : task.schedule.join(", ") || "manual")),
         task.deleted
           ? (pool.deleted ? null : deletedTag("No longer defined by the app; known from its runs"))
-          : el("button", { title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a run now", disabled: notDeployed(), onclick: (e) => { e.stopPropagation(); runNow(pool.name, task.name, e.target); } }, "Run"));
+          : el("button", { title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a run now", disabled: notDeployed(), onclick: (e) => { e.stopPropagation(); task.params.length ? askInputs(pool.name, task) : runNow(pool.name, task.name, e.target); } }, "Run"));
     }))));
 }
 
@@ -373,8 +381,17 @@ function detailRow(run) {
     ["Run id", run.run_id], ["Pool", run.pool], ["Scheduled for", run.scheduled_for],
     ["Queued at", run.queued_at], ["Started at", run.started_at], ["Finished at", run.finished_at],
   ];
+  const hasInputs = Object.keys(run.inputs ?? {}).length > 0;
+  const task = !taskDeleted(run.pool, run.task) && state.project.pools.find((p) => p.name === run.pool).tasks.find((t) => t.name === run.task);
   return el("tr", { class: "detail" }, el("td", { colspan: 6 },
     el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")])),
+    hasInputs ? [el("div", { class: "log-label" }, "Inputs"), el("pre", { class: "log" }, JSON.stringify(run.inputs, null, 2))] : null,
+    task ? el("div", { class: "detail-actions" },
+      el("button", {
+        title: notDeployed() ? `Nothing is deployed to ${state.env}` : "Queue a new run with these inputs",
+        disabled: notDeployed(),
+        onclick: (e) => task.params.length ? askInputs(run.pool, task, run.inputs ?? {}) : runNow(run.pool, task.name, e.target),
+      }, task.params.length ? "Run again…" : "Run again")) : null,
     filesBlock(run),
     logBlock(run)));
 }
@@ -576,20 +593,65 @@ async function switchEnv(env) {
   await refresh();
 }
 
-async function runNow(pool, task, button) {
+function enqueueRun(pool, task, inputs = {}) {
+  return api("/api/enqueue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task: taskKey(pool, task), inputs, target: state.env }),
+  });
+}
+
+async function runNow(pool, task, button, inputs = {}) {
   button.disabled = true;
   try {
-    await api("/api/enqueue", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ task: taskKey(pool, task), target: state.env }),
-    });
+    await enqueueRun(pool, task, inputs);
     await refresh();
   } catch (e) {
     setStatus(`Couldn't queue ${task}: ${e.message}`, true);
   } finally {
     button.disabled = false;
   }
+}
+
+/** A dialog for a task's inputs, outside the sidebar so polling doesn't redraw it while typing. */
+function askInputs(pool, task, inputs = null) {
+  const draft = inputs ?? Object.fromEntries(task.params.filter((p) => p.required).map((p) => [p.name, ""]));
+  const text = el("textarea", { spellcheck: "false", "aria-label": "Inputs as a JSON object" }, JSON.stringify(draft, null, 2));
+  const error = el("div", { class: "error" });
+  const names = task.params.map((p) => p.required ? p.name : `${p.name} (optional)`).join(", ");
+  const submit = el("button", { type: "submit" }, "Queue");
+  const dialog = el("dialog", {},
+    el("form", { onsubmit: async (e) => {
+        e.preventDefault();
+        let parsed;
+        try {
+          parsed = JSON.parse(text.value || "{}");
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("Inputs must be a JSON object.");
+        } catch (err) {
+          error.textContent = err.message;
+          return;
+        }
+        submit.disabled = true;
+        try {
+          await enqueueRun(pool, task.name, parsed);
+          dialog.close();
+          await refresh();
+        } catch (err) {
+          error.textContent = err.message;
+        } finally {
+          submit.disabled = false;
+        }
+      } },
+      el("h2", {}, taskKey(pool, task.name)),
+      el("p", {}, names ? `Keyword arguments, as JSON: ${names}` : "Keyword arguments, as JSON."),
+      text, error,
+      el("div", { class: "row" },
+        el("button", { type: "button", onclick: () => dialog.close() }, "Cancel"),
+        submit)));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  text.focus();
 }
 
 async function main() {

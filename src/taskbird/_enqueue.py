@@ -13,8 +13,13 @@ if TYPE_CHECKING:
     from taskbird._backend.abc import Backend
 
 
-def enqueue(task: Callable) -> TaskRun:
+def enqueue(task: Callable, /, **inputs) -> TaskRun:
     """Queue a run of `task`, a task function in any pool, and return it.
+
+    `inputs` are passed to the task function as keyword arguments. They must be
+    JSON values (str, int, float, bool, None, and lists and dicts of them),
+    under 16 KB in all, and match the function's parameters; otherwise this
+    raises `taskbird.InputError` and queues nothing.
 
     Inside a task, the run is queued on the worker's target and records the
     run that queued it. It's queued straight away, so it still runs if the
@@ -24,8 +29,8 @@ def enqueue(task: Callable) -> TaskRun:
     ```python
     @small.task(run_every=timedelta(hours=1))
     def check_for_new_videos():
-        if new_videos():
-            taskbird.enqueue(transcribe)
+        for video_id in new_videos():
+            taskbird.enqueue(transcribe, video_id=video_id)
     ```
     """
     from taskbird import POOLS
@@ -38,8 +43,9 @@ def enqueue(task: Callable) -> TaskRun:
         raise ValueError(f"taskbird.enqueue() takes a task function, got {task!r}.")
     pool, found = match
     if context is None:
-        return enqueue_run(_project_backend(Path.cwd(), os.environ.get("TASKBIRD_TARGET")), pool, found.name)
-    return enqueue_run(context.backend, pool, found.name, triggered_by=context.run_id)
+        backend = _project_backend(Path.cwd(), os.environ.get("TASKBIRD_TARGET"))
+        return enqueue_run(backend, pool, found.name, inputs=inputs)
+    return enqueue_run(context.backend, pool, found.name, triggered_by=context.run_id, inputs=inputs)
 
 
 @cache
