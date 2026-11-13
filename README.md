@@ -25,8 +25,13 @@ pool = taskbird.Pool("default")
 Tasks are python functions that run on a Pool.
 
 ```python
+# Run on a cron schedule: weekdays at 9am New York time
+@pool.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
+def standup_reminder():
+    print("Standup in 15 minutes")
+
 # Run on an interval
-@pool.task(run_every=timedelta(hours=1))
+@pool.task(schedule=timedelta(hours=1))
 def ping():
     print("ping")
 
@@ -36,7 +41,7 @@ def pong():
     print("pong")
 
 # Run once at a specific time
-@pool.task(run_once=datetime(2028, 1, 1, 0, 0))
+@pool.task(schedule=datetime(2028, 1, 1, 0, 0), tz="Europe/London")
 def happy_new_year():
     print("Happy new year!")
 
@@ -45,6 +50,16 @@ def happy_new_year():
 def manual_only():
     print("This task only runs when queued by hand.")
 ```
+
+`schedule` takes one of:
+
+- A cron expression: five fields (minute, hour, day of month, month, day of week), with names like `MON` and `JAN`,
+  or a shortcut like `@daily` or `@hourly`. Times are in `tz`, an IANA time zone name, and UTC if it isn't given.
+  Around daylight saving changes, a skipped time runs an hour later and a repeated time runs once.
+- A `timedelta`: runs on an interval. Slots are counted from the Unix epoch, so `timedelta(hours=1)` runs on the hour.
+- A `datetime`: runs once. A naive datetime is in `tz`, or UTC.
+
+If the scheduler misses several times, for example while it isn't running, only the latest one runs.
 
 ### Running locally
 
@@ -97,7 +112,7 @@ splitting one job into steps. A good fit is a dataset and the report that reads
 it:
 
 ```python
-@pool.task(run_every=timedelta(hours=1))
+@pool.task(schedule=timedelta(hours=1))
 def ingest_listings(): ...  # update the listings dataset
 
 
@@ -137,7 +152,7 @@ gpu = taskbird.Pool("gpu", cpu=4, memory=16)
 def transcribe(video_id: str): ...
 
 
-@small.task(run_every=timedelta(minutes=10))
+@small.task(schedule=timedelta(minutes=10))
 def check_for_new_videos():
     for video_id in new_videos():
         taskbird.enqueue(transcribe, video_id=video_id)
@@ -192,7 +207,7 @@ Use [environment variables](#environment-variables) for those.
 Tasks can keep files with their run, such as reports, datasets and plots, and download them from `taskbird ui`:
 
 ```python
-@pool.task(run_every=timedelta(days=1))
+@pool.task(schedule="@daily")
 def listings_report():
     df = load_listings()
     taskbird.attach(df.to_csv(index=False).encode(), name="listings.csv")
@@ -218,7 +233,7 @@ Tasks read configuration, API keys, passwords and other credentials from
 environment variables:
 
 ```python
-@pool.task(run_every=timedelta(hours=1))
+@pool.task(schedule=timedelta(hours=1))
 def sync_crm():
     client = Client(api_key=os.environ["CRM_API_KEY"])
     ...

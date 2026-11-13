@@ -7,7 +7,7 @@ import taskbird
 
 pool = taskbird.Pool('default')
 
-@pool.task(run_every=timedelta(minutes=5))
+@pool.task(schedule=timedelta(minutes=5))
 def check_the_weather():
     if raining():
         print("Still raining")
@@ -16,13 +16,13 @@ def check_the_weather():
         taskbird.notify.send_email("It's not raining anymore!", "admin@acme.co")
 
 
-@pool.task(run_every=timedelta(hours=1))
+@pool.task(schedule="0 * * * *")
 def sync_crm():
     # Set with `taskbird env set CRM_API_KEY`
     client = Client(api_key=os.environ["CRM_API_KEY"])
 
 
-@pool.task(run_every=timedelta(days=1))
+@pool.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
 def daily_report():
     build_report("report.pdf")
     # Kept with the run, to download from `taskbird ui`
@@ -40,6 +40,7 @@ from ._attachments import attach
 from ._enqueue import enqueue
 from ._inputs import InputError
 from ._runs import Status, TaskRun
+from ._schedule import Schedule, make_schedule
 
 __all__ = ["POOLS", "InputError", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
 
@@ -47,15 +48,14 @@ __all__ = ["POOLS", "InputError", "Pool", "Status", "Task", "TaskRun", "attach",
 class Task:
     """A task definition."""
 
-    def __init__(self, func, pool_name, run_every=None, run_after=None, run_once=None, upstream=None):
+    def __init__(self, func, pool_name, schedule: Schedule | None = None, run_after=None, upstream=None):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
         self.func = func
         self.name = func.__name__
         self.pool_name = pool_name
-        self.run_every = run_every
+        self.schedule = schedule
         self.run_after = run_after
-        self.run_once = run_once
         self.upstream = upstream
 
     @property
@@ -114,8 +114,16 @@ class Pool:
         self.tasks = []
         POOLS.append(self)
 
-    def task(self, run_every=None, run_after=None, run_once=None):
-        """A decorator to define a task."""
+    def task(self, schedule=None, run_after=None, tz: str | None = None):
+        """A decorator to define a task.
+
+        - schedule: when to queue it, as a cron expression ("0 9 * * MON-FRI"),
+          an interval (timedelta) or a single time (datetime)
+        - tz: the IANA time zone cron expressions and naive datetimes are in; UTC by default
+        - run_after: a task function; each successful run of it queues a run of this one
+        """
+        # Checked at definition, so mistakes fail at import rather than in the scheduler
+        parsed = make_schedule(schedule, tz)
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -128,7 +136,7 @@ class Pool:
                 if upstream is None:
                     raise ValueError(f"run_after for {func.__name__!r} must be a task function, got {run_after!r}.")
             # Scheduled and run_after runs have no inputs, so every parameter needs a default
-            if run_every is not None or run_once is not None or run_after is not None:
+            if parsed is not None or run_after is not None:
                 try:
                     inspect.signature(func).bind()
                 except TypeError as e:
@@ -139,9 +147,8 @@ class Pool:
                 Task(
                     func,
                     self.pool_name,
-                    run_every=run_every,
+                    schedule=parsed,
                     run_after=run_after,
-                    run_once=run_once,
                     upstream=upstream,
                 )
             )

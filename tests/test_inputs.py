@@ -123,7 +123,12 @@ def test_inputs_that_no_longer_match_fail_the_run(pools, backend, drain, all_run
 
 @pytest.mark.parametrize(
     "schedule",
-    [{"run_every": timedelta(hours=1)}, {"run_once": datetime(2030, 1, 1)}, {"run_after": "upstream"}],
+    [
+        {"schedule": timedelta(hours=1)},
+        {"schedule": datetime(2030, 1, 1)},
+        {"schedule": "@daily"},
+        {"run_after": "upstream"},
+    ],
 )
 def test_scheduled_tasks_need_defaults_for_every_parameter(pools, schedule):
     pool = taskbird.Pool("default")

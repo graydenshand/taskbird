@@ -1,12 +1,12 @@
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import taskbird
 
 pool = taskbird.Pool("default")
 
 
-@pool.task(run_every=timedelta(days=1))
+@pool.task(schedule="@daily")
 def hello():
     name = os.environ.get("NAME", "World")
     print(f"{datetime.now().isoformat()} - Hello {name}")

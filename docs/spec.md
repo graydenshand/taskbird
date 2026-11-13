@@ -41,8 +41,7 @@ Invoked on a regular interval like 1min or 10s.
 
 Tasks can be scheduled with different trigger rules:
 
-- run_once: run once at specific time
-- run_schedule: run periodically (daily, weekly, monthly, etc)
+- schedule: a cron expression (in a time zone), an interval, or a single time
 - run_after: run after another task
 
 Tasks can also be scheduled manually be external proceses.

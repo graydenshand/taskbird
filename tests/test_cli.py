@@ -14,7 +14,7 @@ etl = taskbird.Pool("etl")
 reports = taskbird.Pool("reports")
 
 
-@etl.task(run_every=timedelta(hours=1))
+@etl.task(schedule=timedelta(hours=1))
 def ingest(): ...
 
 
@@ -22,7 +22,7 @@ def ingest(): ...
 def report(): ...
 
 
-@reports.task(run_once=datetime(2026, 12, 1, 9))
+@reports.task(schedule=datetime(2026, 12, 1, 9))
 def kickoff(): ...
 
 
@@ -55,7 +55,7 @@ def test_tasks_lists_every_task_and_its_trigger(project):
         "TASK             TRIGGER",
         "etl.ingest       every 1h",
         "reports.report   after etl.ingest",
-        "reports.kickoff  once at 2026-12-01T09:00:00",
+        "reports.kickoff  once at 2026-12-01T09:00:00+00:00",
         "reports.manual   -",
     ]
 

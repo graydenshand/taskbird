@@ -27,7 +27,7 @@ def enqueue(task: Callable, /, **inputs) -> TaskRun:
     it's queued on the project's target, like `taskbird enqueue`.
 
     ```python
-    @small.task(run_every=timedelta(hours=1))
+    @small.task(schedule=timedelta(hours=1))
     def check_for_new_videos():
         for video_id in new_videos():
             taskbird.enqueue(transcribe, video_id=video_id)

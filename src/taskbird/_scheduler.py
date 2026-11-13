@@ -1,6 +1,5 @@
-import math
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 
 from taskbird import Pool, Task, TaskRun
 from taskbird._backend.abc import Backend
@@ -8,44 +7,19 @@ from taskbird._inputs import check_inputs
 from taskbird._runs import utcnow
 
 
-def _duration(td: timedelta) -> str:
-    seconds = int(td.total_seconds())
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds % size == 0 and seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
-
-
 def describe_schedule(task: Task) -> list[str]:
     """What triggers a task, e.g. ["every 5m", "after ingest"]; empty if it only runs when queued."""
     parts = []
-    if task.run_every is not None:
-        parts.append(f"every {_duration(task.run_every)}")
-    if task.run_once is not None:
-        parts.append(f"once at {task.run_once.isoformat()}")
+    if task.schedule is not None:
+        parts.append(str(task.schedule))
     if task.upstream is not None:
         parts.append(f"after {task.upstream.qualified_name}")
     return parts
 
 
 def due_at(task: Task, since: datetime, now: datetime) -> datetime | None:
-    """The latest time in (since, now] that `task` should have run, if any.
-
-    Derived from the schedule alone, so a scheduler needs no memory beyond
-    the time of its previous tick (e.g. a lambda invoked once a minute).
-    """
-    if task.run_once is not None:
-        # Naive datetimes are interpreted as local time
-        run_once = task.run_once.astimezone(UTC)
-        if since < run_once <= now:
-            return run_once
-    if task.run_every is not None:
-        # Slots are aligned to the epoch; only the latest missed slot runs
-        interval = task.run_every.total_seconds()
-        slot = math.floor(now.timestamp() / interval) * interval
-        if slot > since.timestamp():
-            return datetime.fromtimestamp(slot, UTC)
-    return None
+    """The latest time in (since, now] that `task` should have run, if any."""
+    return task.schedule.due(since, now) if task.schedule is not None else None
 
 
 def enqueue(
