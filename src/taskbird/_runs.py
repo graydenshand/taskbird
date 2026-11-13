@@ -56,6 +56,11 @@ class TaskRun:
     # Estimated compute cost in USD: run time at the worker's hourly price.
     # None where there's no price, e.g. locally.
     cost: float | None = None
+    # Retries: which try this is, counting from 1, the failed run it retries,
+    # and the first attempt's id, which every attempt shares (None on the first)
+    attempt: int = 1
+    retry_of: str | None = None
+    first_attempt: str | None = None
 
     @classmethod
     def new(
@@ -76,6 +81,19 @@ class TaskRun:
             queued_at=utcnow(),
             triggered_by=triggered_by,
             inputs=inputs or {},
+        )
+
+    def retry(self) -> TaskRun:
+        """The next attempt at this failed run: a new queued run with the same inputs, linked back to it.
+
+        It keeps `scheduled_for` and `triggered_by`, so it reads as the same
+        scheduled or triggered run, tried again.
+        """
+        return replace(
+            TaskRun.new(self.pool, self.task, self.scheduled_for, self.triggered_by, self.inputs),
+            attempt=self.attempt + 1,
+            retry_of=self.run_id,
+            first_attempt=self.first_attempt or self.run_id,
         )
 
     def started(self) -> TaskRun:

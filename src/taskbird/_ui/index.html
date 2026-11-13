@@ -116,6 +116,10 @@
   dialog .error { color: var(--fail); font-size: 12px; min-height: 1em; margin: 4px 0; }
   dialog .row { display: flex; justify-content: flex-end; gap: 6px; }
   .detail-actions { margin-top: 8px; }
+  a.run-link { color: var(--accent); text-decoration: none; } a.run-link:hover { text-decoration: underline; }
+  .attempts { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+  .attempts button { font-size: 12px; padding: 1px 8px; }
+  .attempts button.active { border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -157,9 +161,10 @@ const TERMINAL = new Set(["succeeded", "failed"]);
 // find: the run id filter, lowercase; part of an id filters the window's runs, a whole id looks the run up
 // found / findError: the run a whole id found, from any time, or why it wasn't
 // openFound: a whole id to expand once it's found
+// open: the rows expanded, by row key (see rows()); attempt: row key -> the attempt shown in its detail, if not the latest
 const state = {
   project: null, env: null, deployment: null, runs: [], poolStatus: {}, status: null, pool: null, task: null,
-  open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null,
+  open: new Set(), attempt: new Map(), logs: new Map(), files: new Map(), vars: null, varsError: null,
   find: "", found: null, findError: null, openFound: null,
 };
 const RUN_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
@@ -386,14 +391,31 @@ async function deleteVar(name, button) {
   }
 }
 
-function filteredRuns() {
-  // A whole id finds one run, whatever the window and other filters
-  if (findingOne()) return state.found ? [state.found] : [];
-  return state.runs.filter((run) =>
+/** The id every attempt at a run shares: its first attempt's. */
+const groupKey = (run) => run.first_attempt ?? run.run_id;
+
+/**
+ * What the table lists: one row per run, however many times it was tried, as
+ * { key, run: its latest attempt, attempts: oldest first }. Attempts from before the
+ * window aren't loaded, so a row can be missing its first ones.
+ */
+function rows() {
+  // A whole id finds one run, whatever the window and other filters, and shows just that attempt
+  if (findingOne()) return state.found ? [{ key: state.found.run_id, run: state.found, attempts: [state.found] }] : [];
+  const groups = new Map();
+  for (const run of state.runs) {  // newest first, so a row's first run is its latest attempt
+    const key = groupKey(run);
+    if (!groups.has(key)) groups.set(key, { key, run, attempts: [] });
+    groups.get(key).attempts.unshift(run);
+  }
+  return [...groups.values()].filter(({ run, attempts }) =>
     (!state.task || taskKey(run.pool, run.task) === state.task) &&
     (!state.pool || run.pool === state.pool) &&
-    (!state.find || run.run_id.includes(state.find)));
+    (!state.find || attempts.some((a) => a.run_id.includes(state.find))));
 }
+
+/** The attempt a row's detail shows: the one picked, else the latest. */
+const shownAttempt = (row) => row.attempts.find((a) => a.run_id === state.attempt.get(row.key)) ?? row.run;
 
 /** Filter by run id. A pasted alert line works too: a whole id in it is picked out. */
 function setFind(raw, { typed = false } = {}) {
@@ -426,7 +448,9 @@ async function findRun() {
 }
 
 function renderStats() {
-  const runs = filteredRuns();
+  // A run counts by its latest attempt, so one that failed and then succeeded on a retry isn't a failure
+  const shown = rows();
+  const runs = shown.map((row) => row.run);
   const count = (s) => runs.filter((r) => r.status === s).length;
   const stats = [
     [null, "Runs", runs.length],
@@ -435,11 +459,11 @@ function renderStats() {
     ["running", "Running", count("running")],
     ["queued", "Queued", count("queued")],
   ];
-  // Only runs on a priced worker (deployed ones) have a cost
-  const priced = runs.filter((r) => r.cost !== null && r.cost !== undefined);
+  // Only runs on a priced worker (deployed ones) have a cost. Every attempt cost something
+  const priced = shown.flatMap((row) => row.attempts).filter((r) => r.cost !== null && r.cost !== undefined);
   const cost = priced.length ? el("div", {
       class: "stat static",
-      title: `Compute for ${priced.length} finished run${priced.length === 1 ? "" : "s"}: run time at the worker's Fargate price. Excludes idle workers and other services.`,
+      title: `Compute for ${priced.length} finished run${priced.length === 1 ? "" : "s"}, counting each attempt: run time at the worker's Fargate price. Excludes idle workers and other services.`,
     },
     el("div", { class: "label" }, "Est. cost"),
     el("div", { class: "value" }, fmtCost(priced.reduce((sum, r) => sum + r.cost, 0)))) : null;
@@ -458,7 +482,35 @@ function renderToolbar() {
   $("toolbar").replaceChildren(...(chips.length ? ["Filtered by", ...chips] : []));
 }
 
-function detailRow(run) {
+/** The run that retried each failed run, by the failed run's id, among the runs loaded. */
+function retries() {
+  return new Map(state.runs.filter((run) => run.retry_of).map((run) => [run.retry_of, run]));
+}
+
+/** Buttons to switch a row's detail between its attempts, if it has more than one. */
+function attemptPicker(row, shown) {
+  if (row.attempts.length < 2) return null;
+  const pick = (attempt) => (e) => {
+    e.stopPropagation();
+    state.attempt.set(row.key, attempt.run_id);
+    Promise.all([loadLog(attempt), loadFiles(attempt)]).then(renderRuns, (err) => setStatus(err.message, true));
+    renderRuns();
+  };
+  return el("div", { class: "attempts" }, row.attempts.map((attempt) =>
+    el("button", { class: attempt === shown ? "active" : "", title: attempt.run_id, onclick: pick(attempt) },
+      el("span", { class: "status" }, el("span", { class: `dot ${attempt.status}` }), `Attempt ${attempt.attempt ?? 1}`))));
+}
+
+/** A run id that finds that run when clicked. */
+function runLink(id) {
+  return el("a", { href: "#", class: "run-link", onclick: (e) => { e.preventDefault(); e.stopPropagation(); setFind(id); } }, id);
+}
+
+function detailRow(row, retriesById) {
+  const run = shownAttempt(row);
+  // Without the attempt picker (a run found by id, or the rest of its attempts outside the window), link them instead
+  const links = row.attempts.length < 2;
+  const retriedAs = links && retriesById.get(run.run_id);
   const fields = [
     ["Run id", run.run_id], ["Pool", run.pool], ["Scheduled for", run.scheduled_for],
     ["Queued at", run.queued_at], ["Started at", run.started_at], ["Finished at", run.finished_at],
@@ -466,8 +518,12 @@ function detailRow(run) {
   const hasInputs = Object.keys(run.inputs ?? {}).length > 0;
   const task = !taskDeleted(run.pool, run.task) && state.project.pools.find((p) => p.name === run.pool).tasks.find((t) => t.name === run.task);
   return el("tr", { class: "detail" }, el("td", { colspan: 6 },
+    attemptPicker(row, run),
     el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")]),
-      run.cost !== null && run.cost !== undefined ? [el("dt", {}, "Est. cost"), el("dd", {}, fmtCost(run.cost))] : null),
+      run.cost !== null && run.cost !== undefined ? [el("dt", {}, "Est. cost"), el("dd", {}, fmtCost(run.cost))] : null,
+      links && ((run.attempt ?? 1) > 1 || retriedAs) ? [el("dt", {}, "Attempt"), el("dd", {}, run.attempt ?? 1)] : null,
+      links && run.retry_of ? [el("dt", {}, "Retry of"), el("dd", {}, runLink(run.retry_of))] : null,
+      retriedAs ? [el("dt", {}, "Retried as"), el("dd", {}, runLink(retriedAs.run_id))] : null),
     hasInputs ? [el("div", { class: "log-label" }, "Inputs"), el("pre", { class: "log" }, JSON.stringify(run.inputs, null, 2))] : null,
     task ? el("div", { class: "detail-actions" },
       el("button", {
@@ -531,9 +587,8 @@ async function loadLog(run) {
 }
 
 async function loadOpenLogs() {
-  // The found run may be outside the window; by id, so it isn't loaded twice
-  const shown = new Map([...state.runs, ...(state.found ? [state.found] : [])].map((run) => [run.run_id, run]));
-  const open = [...shown.values()].filter((run) => state.open.has(run.run_id));
+  // The attempt each open row shows; the found run may be outside the window
+  const open = rows().filter((row) => state.open.has(row.key)).map(shownAttempt);
   await Promise.all([...open.map(loadLog), ...open.map(loadFiles)]);
 }
 
@@ -543,8 +598,8 @@ function renderRuns() {
   scrollPositions = new Map([...document.querySelectorAll("pre.log")].map((pre) => [pre.dataset.run, {
     top: pre.scrollTop, atBottom: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4,
   }]));
-  const runs = filteredRuns().filter((run) => findingOne() || !state.status || run.status === state.status);
-  if (!runs.length) {
+  const shown = rows().filter((row) => findingOne() || !state.status || row.run.status === state.status);
+  if (!shown.length) {
     const message = state.deployment?.error ? `Couldn't load runs from ${state.env}.`
       : notDeployed() ? `Nothing is deployed to ${state.env} yet.`
       : findingOne() ? state.findError ?? "Looking up run…"
@@ -554,25 +609,31 @@ function renderRuns() {
     return;
   }
   const now = new Date().toISOString();
-  $("runs").replaceChildren(...runs.flatMap((run) => {
-    const open = state.open.has(run.run_id);
+  const retriedAs = retries();
+  $("runs").replaceChildren(...shown.flatMap((row) => {
+    const { run } = row;
+    const open = state.open.has(row.key);
     const toggle = () => {
-      if (open) state.open.delete(run.run_id);
+      if (open) state.open.delete(row.key);
       else {
-        state.open.add(run.run_id);
-        Promise.all([loadLog(run), loadFiles(run)]).then(renderRuns, (e) => setStatus(e.message, true));
+        state.open.add(row.key);
+        const attempt = shownAttempt(row);
+        Promise.all([loadLog(attempt), loadFiles(attempt)]).then(renderRuns, (e) => setStatus(e.message, true));
       }
       renderRuns();
     };
-    const row = el("tr", { class: "run", onclick: toggle },
+    const tr = el("tr", { class: "run", onclick: toggle },
       el("td", {}, el("span", { class: "status" }, el("span", { class: `dot ${run.status}` }), run.status)),
       el("td", { class: "mono" }, run.task,
+        (run.attempt ?? 1) > 1 ? el("span", { class: "tag", title: findingOne() ? `Retry of ${run.retry_of}` : "Tried this many times; the row shows the latest" },
+          findingOne() ? `attempt ${run.attempt}` : `${run.attempt} attempts`) : null,
+        retriedAs.has(run.run_id) ? el("span", { class: "tag", title: `Retried as ${retriedAs.get(run.run_id).run_id}` }, "retried") : null,
         taskDeleted(run.pool, run.task) ? deletedTag("No longer defined by the app") : null),
       el("td", { title: new Date(run.scheduled_for).toLocaleString() }, fmtAgo(run.scheduled_for)),
       el("td", {}, fmtDuration(span(run.queued_at, run.started_at ?? (run.status === "queued" ? now : null)))),
       el("td", {}, fmtDuration(span(run.started_at, run.finished_at ?? (run.status === "running" ? now : null)))),
       el("td", { class: "mono muted" }, run.run_id.slice(-8)));
-    return open ? [row, detailRow(run)] : [row];
+    return open ? [tr, detailRow(row, retriedAs)] : [tr];
   }));
 }
 
@@ -678,7 +739,7 @@ async function switchEnv(env) {
   url.searchParams.set("env", env);
   history.replaceState(null, "", url);
   // Runs and logs belong to one environment; filters carry over
-  Object.assign(state, { deployment: null, runs: [], poolStatus: {}, open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null });
+  Object.assign(state, { deployment: null, runs: [], poolStatus: {}, open: new Set(), attempt: new Map(), logs: new Map(), files: new Map(), vars: null, varsError: null });
   // A run id is looked up again in the new environment, and opened if it's there
   Object.assign(state, { found: null, findError: null, openFound: findingOne() ? state.find : null });
   render();

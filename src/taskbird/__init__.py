@@ -39,6 +39,7 @@ def daily_report():
 import inspect
 import re
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from ._attachments import attach
@@ -59,6 +60,41 @@ def _check_failure_handler(handler):
     return handler
 
 
+MAX_RETRY_DELAY = timedelta(minutes=15)
+"""The longest wait before a retry: SQS delays a message by at most 15 minutes."""
+
+
+@dataclass(frozen=True)
+class Retries:
+    """How a task's failed runs are retried.
+
+    - retries: how many more times to try after a run fails
+    - delay: the wait before the first retry
+    - backoff: what each later wait is multiplied by, e.g. 2.0 doubles it.
+      Waits stop growing at 15 minutes.
+    """
+
+    retries: int = 0
+    delay: timedelta = timedelta(minutes=1)
+    backoff: float = 1.0
+
+    def __post_init__(self):
+        if isinstance(self.retries, bool) or not isinstance(self.retries, int) or self.retries < 0:
+            raise ValueError(f"retries must be a whole number, 0 or more, got {self.retries!r}.")
+        if not isinstance(self.delay, timedelta) or not timedelta(0) <= self.delay <= MAX_RETRY_DELAY:
+            raise ValueError(f"retry_delay must be a timedelta from 0 to 15 minutes, got {self.delay!r}.")
+        if isinstance(self.backoff, bool) or not isinstance(self.backoff, int | float) or self.backoff < 1:
+            raise ValueError(f"retry_backoff must be a number, 1 or more, got {self.backoff!r}.")
+
+    def delay_after(self, attempt: int) -> timedelta | None:
+        """The wait before retrying a run's `attempt`-th try, if it fails; None if it was the last."""
+        if attempt > self.retries:
+            return None
+        # Capped in seconds, before it becomes a timedelta, so a large backoff can't overflow one
+        seconds = self.delay.total_seconds() * self.backoff ** min(attempt - 1, 64)
+        return timedelta(seconds=min(seconds, MAX_RETRY_DELAY.total_seconds()))
+
+
 class Task:
     """A task definition."""
 
@@ -70,6 +106,7 @@ class Task:
         run_after=None,
         upstream=None,
         failure_handler: FailureHandler | None = None,
+        retries: Retries = Retries(),
     ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
@@ -81,6 +118,8 @@ class Task:
         self.upstream = upstream
         # The one that applies to this task: its own, else its pool's
         self.failure_handler = failure_handler
+        # Its own settings, with any it left out taken from its pool's
+        self.retries = retries
 
     @property
     def qualified_name(self) -> str:
@@ -110,6 +149,8 @@ class Pool:
     - idle_timeout: how long the queue must be empty before scaling down to `min_workers`
     - failure_handler: called with the `TaskRun` of each of this pool's runs that
       fails, e.g. to send an alert. A task's own `failure_handler` replaces it.
+    - retries / retry_delay / retry_backoff: defaults for this pool's tasks;
+      see `Pool.task()`. A task's own settings replace them.
 
     Failure handlers run on a worker in the pool, after the run is recorded as
     failed, with the project's environment variables set, so they can read
@@ -133,6 +174,9 @@ class Pool:
         max_workers: int = 1,
         idle_timeout: timedelta = timedelta(minutes=5),
         failure_handler: FailureHandler | None = None,
+        retries: int = 0,
+        retry_delay: timedelta = timedelta(minutes=1),
+        retry_backoff: float = 1.0,
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -148,6 +192,7 @@ class Pool:
         self.max_workers = max_workers
         self.idle_timeout = idle_timeout
         self.failure_handler = _check_failure_handler(failure_handler)
+        self.retries = Retries(retries, retry_delay, retry_backoff)
         self.tasks = []
         POOLS.append(self)
 
@@ -157,6 +202,9 @@ class Pool:
         run_after=None,
         tz: str | None = None,
         failure_handler: FailureHandler | None = None,
+        retries: int | None = None,
+        retry_delay: timedelta | None = None,
+        retry_backoff: float | None = None,
     ):
         """A decorator to define a task.
 
@@ -164,11 +212,19 @@ class Pool:
           an interval (timedelta) or a single time (datetime)
         - tz: the IANA time zone cron expressions and naive datetimes are in; UTC by default
         - run_after: a task function; each successful run of it queues a run of this one
-        - failure_handler: called with the `TaskRun` of each run that fails, instead of the pool's
+        - failure_handler: called with the `TaskRun` of each run that fails, instead of the pool's.
+          With retries, only once the last attempt fails
+        - retries: how many more times to try a run that raises an exception, each
+          as a new run with the same inputs. The pool's (0 by default) if not given
+        - retry_delay: how long to wait before the first retry, up to 15 minutes; the pool's (1 minute by default)
+        - retry_backoff: what each later wait is multiplied by, e.g. 2.0 doubles it, up to
+          15 minutes; the pool's (1.0, the same wait each time, by default)
         """
         # Checked at definition, so mistakes fail at import rather than in the scheduler
         parsed = make_schedule(schedule, tz)
         _check_failure_handler(failure_handler)
+        overrides = {"retries": retries, "delay": retry_delay, "backoff": retry_backoff}
+        retry_settings = replace(self.retries, **{k: v for k, v in overrides.items() if v is not None})
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -196,6 +252,7 @@ class Pool:
                     run_after=run_after,
                     upstream=upstream,
                     failure_handler=failure_handler or self.failure_handler,
+                    retries=retry_settings,
                 )
             )
             return func

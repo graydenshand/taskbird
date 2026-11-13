@@ -25,7 +25,7 @@ first-time reader:
 - **What it costs when idle:** "low monthly overhead" is the main pitch, so give an estimate for an idle deployment
   with `min_workers=0` (the Lambda every minute, EventBridge, S3, SQS requests, CloudWatch logs and alarms), and what
   `min_workers=1` adds.
-- **What happens when things go wrong:** failures, retries (02), worker crashes and OOM (03), timeouts (04), and
+- **What happens when things go wrong:** failures, retries, worker crashes and OOM (03), timeouts (04), and
   overlapping runs (05), linked from one section once those land.
 - **Comparison:** a short "why not Airflow / Celery / RQ / Lambda + EventBridge" section. `docs/spec.md` already has
   most of this.

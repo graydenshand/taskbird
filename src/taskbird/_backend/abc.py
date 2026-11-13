@@ -15,7 +15,7 @@ import re
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import BinaryIO
 
 from taskbird import Pool, TaskRun
@@ -63,8 +63,8 @@ class Queue(ABC):
     """A queue of task runs for one pool."""
 
     @abstractmethod
-    def put(self, run: TaskRun) -> None:
-        """Enqueue a run."""
+    def put(self, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
+        """Enqueue a run, to be claimed no sooner than `delay` from now (at most 15 minutes)."""
 
     @abstractmethod
     def get(self, timeout: float) -> Message | None:

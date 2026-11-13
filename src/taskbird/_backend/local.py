@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
@@ -28,21 +28,45 @@ def _atomic_write(path: Path, text: str):
 
 
 class DirQueue(Queue):
-    """A queue backed by a directory. Workers claim a run by renaming its file."""
+    """A queue backed by a directory. Workers claim a run by renaming its file.
+
+    Delayed runs wait in `delayed/`, named for when they're due, and move to
+    `pending/` once they are.
+    """
 
     def __init__(self, root: Path, poll_interval: float = 0.25):
         self.pending = root / "pending"
+        self.delayed = root / "delayed"
         self.claimed = root / "claimed"
-        self.pending.mkdir(parents=True, exist_ok=True)
-        self.claimed.mkdir(parents=True, exist_ok=True)
+        for path in (self.pending, self.delayed, self.claimed):
+            path.mkdir(parents=True, exist_ok=True)
         self.poll_interval = poll_interval
 
-    def put(self, run: TaskRun) -> None:
-        _atomic_write(self.pending / f"{run.run_id}.json", run.to_json())
+    def put(self, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
+        if delay <= timedelta(0):
+            _atomic_write(self.pending / f"{run.run_id}.json", run.to_json())
+            return
+        # Written under a name that doesn't end in .json, then renamed, so it's never seen half written
+        due = int((time.time() + delay.total_seconds()) * 1000)
+        _atomic_write(self.delayed / f"{due:013d}-{run.run_id}.json", run.to_json())
+
+    def _release_due(self):
+        """Move delayed runs that are due to pending/."""
+        now = int(time.time() * 1000)
+        # Zero-padded, so names sort by due time
+        for path in sorted(self.delayed.glob("*.json")):
+            due, _, name = path.name.partition("-")
+            if int(due) > now:
+                break
+            try:
+                path.rename(self.pending / name)
+            except FileNotFoundError:
+                continue  # another worker moved it first
 
     def get(self, timeout: float) -> Message | None:
         deadline = time.monotonic() + timeout
         while True:
+            self._release_due()
             # uuid7 run ids sort by creation time, so this is FIFO
             for path in sorted(self.pending.glob("*.json")):
                 claimed = self.claimed / path.name

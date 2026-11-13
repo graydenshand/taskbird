@@ -40,7 +40,7 @@ import time
 import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 from urllib.request import Request, urlopen
@@ -121,8 +121,12 @@ class SQSQueue(Queue):
         self.url = url
         self._heartbeats: dict[str, threading.Event] = {}
 
-    def put(self, run: TaskRun) -> None:
-        self.sqs.send_message(QueueUrl=self.url, MessageBody=run.to_json())
+    def put(self, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
+        # Delayed messages aren't counted as visible or in flight, so they don't keep
+        # a pool scaled out while they wait; the backlog alarm sees them once they're due
+        self.sqs.send_message(
+            QueueUrl=self.url, MessageBody=run.to_json(), DelaySeconds=min(900, math.ceil(delay.total_seconds()))
+        )
 
     def get(self, timeout: float) -> Message | None:
         # SQS long polls for at most 20 seconds

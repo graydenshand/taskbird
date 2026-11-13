@@ -32,9 +32,11 @@ get the least information. An OOM-killed task is also likely to be re-run twice 
    - Local: on startup, and periodically, a worker can move files in `claimed/` back to `pending/`, or mark them
      lost, if no live process holds them. Recording the claiming worker's PID in the claimed file is enough.
 
-3. **Decide whether a crash should be retried at all.** With retries (02) in place, a lost run could count as a
-   failed attempt and follow the task's `retries` setting, rather than the fixed `MAX_RECEIVES = 3`. Setting
-   `maxReceiveCount` to 1 and making retries explicit might be simplest.
+3. **Decide whether a crash should be retried at all.** Retries (`retries=` on `Pool` and `Pool.task()`) only cover
+   runs that raise; a crash still gets SQS's fixed `MAX_RECEIVES = 3` redeliveries of the same run, on top of them.
+   A lost run could count as a failed attempt instead and follow the task's `retries` setting: queue `run.retry()`
+   as `Worker.retry` does, else call the failure handler. Setting `maxReceiveCount` to 1 and making retries explicit
+   might be simplest.
 
 4. **Call the failure handler for lost runs.** `failure_handler=` (on `Pool` and `Pool.task()`) is called by
    `Worker.handle_failure` in `src/taskbird/_worker.py` when a run raises, but a lost run has no worker left to call

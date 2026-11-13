@@ -37,7 +37,7 @@ designing before building.
 
 Plus a pool-level default, and maybe a global default (e.g. 12h) so nothing runs forever by accident. A timed-out
 run fails with `error = "Timed out after 30m"`, keeps its log up to that point, and counts as a failed attempt for
-retries (02). The task's `failure_handler` is called for it, as for any failed run. If the timeout is enforced by
+retries (`Worker.retry`). The task's `failure_handler` is called for it, as for any failed run. If the timeout is enforced by
 killing the worker, use the internal "failure handler" run from 03.
 
 **Cancellation**

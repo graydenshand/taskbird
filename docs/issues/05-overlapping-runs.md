@@ -38,6 +38,10 @@ queued once per video) that shouldn't overwhelm a downstream API.
 - `"skip"` in the scheduler alone isn't airtight (a run queued by hand or by `run_after` can still overlap). Enforcing
   it fully would need the worker to check, and requeue or skip, when it claims a run. Deciding which runs `overlap`
   applies to (scheduled only, or all) is part of this issue.
+- Retries: a retry of a scheduled run can still be waiting or running when the next scheduled run comes due (with
+  `retries=3` and `retry_delay=timedelta(minutes=15)`, an hourly task waits 45 minutes between its attempts, before
+  counting how long they run). `"skip"` should count a
+  pending retry as an unfinished run.
 - Interaction with lost runs (03): a run stuck as `RUNNING` would block a `"skip"` task forever, so 03 should land
   first or together.
 

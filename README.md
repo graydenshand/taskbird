@@ -286,10 +286,53 @@ as SecureStrings, the rest as Strings. Standard parameters are free. Workers
 can read them, and the scheduler can't. They can be set before the first
 deploy, and `taskbird destroy` deletes them.
 
+## Retries
+
+A run that raises an exception fails, and by default stays failed. To try
+again, give the task (or its pool, for all its tasks) `retries`:
+
+```python
+from datetime import timedelta
+
+
+@etl.task(schedule="@hourly", retries=3, retry_delay=timedelta(minutes=1), retry_backoff=2.0)
+def sync_crm(): ...
+```
+
+- `retries`: how many more times to try after a failure. 0 by default.
+- `retry_delay`: how long to wait before the first retry. 1 minute by default, and at most 15 minutes.
+- `retry_backoff`: what each later wait is multiplied by. With the settings above,
+  the waits are 1, 2 and 4 minutes. 1.0 (the same wait each time) by default, and
+  no wait grows past 15 minutes.
+
+```python
+etl = taskbird.Pool("etl", retries=2)  # every task in the pool, unless it sets its own
+
+
+@etl.task(retries=0)  # never retried
+def send_invoices(): ...
+```
+
+Each attempt is a new run with the same inputs and its own log. `taskbird ui` lists
+them as one run, with the latest attempt's status, so a run that succeeded on a retry
+doesn't count as a failure; open it to see each attempt. On the `TaskRun`, `attempt`
+counts from 1, `retry_of` is the attempt before, and `first_attempt` is the id every attempt shares. Tasks with `run_after` are queued once, after the
+attempt that succeeds, and a [failure handler](#failure-alerts) is called once, after the last attempt fails.
+
+Retries use the task's settings at the time the run fails, so a deploy that
+changes them applies to runs already in progress. A task that's been renamed or
+removed since its run was queued isn't retried.
+
+On AWS, a pool with `min_workers=0` can scale to zero while a retry waits; a
+worker starts once the retry is due, which can take a minute or two.
+
+Only exceptions are retried. A worker that dies mid-run (e.g. out of memory) is a separate case: SQS
+delivers the same run to another worker, up to three times.
+
 ## Failure alerts
 
 To hear about failed runs, give a pool or a task a `failure_handler`: a
-function that's called with the failed `TaskRun`. taskbird doesn't send alerts
+function that's called with the failed `TaskRun` (with [retries](#retries), once the last attempt fails). taskbird doesn't send alerts
 itself, so the handler posts wherever you want them, e.g. a Slack webhook:
 
 ```python
