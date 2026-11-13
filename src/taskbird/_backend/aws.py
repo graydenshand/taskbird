@@ -92,6 +92,10 @@ FARGATE_PRICES = {
     "X86_64": (0.04048, 0.004445),
     "ARM64": (0.03238, 0.00356),
 }
+# Fargate ephemeral storage: the first 20 GB is included, the rest costs USD per GB-hour.
+FREE_DISK = 20
+MAX_DISK = 200
+DISK_PRICE = 0.000111
 
 MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue")
 
@@ -385,7 +389,7 @@ class AWSBackend(Backend):
         if "ECS_AGENT_URI" not in os.environ:
             return None
         arch = "ARM64" if platform.machine().lower() in ("aarch64", "arm64") else "X86_64"
-        return fargate_price(pool.cpu, pool.memory, arch)
+        return fargate_price(pool.cpu, pool.memory, arch, pool.disk)
 
     def wake(self, pool: Pool, queued: int):
         """Make sure an autoscaled pool will pick up runs that were just queued.
@@ -440,10 +444,10 @@ class AWSBackend(Backend):
         return last_tick
 
 
-def fargate_price(cpu: float, memory: float, arch: str) -> float:
-    """Estimated USD per hour for a Fargate task with `cpu` vCPUs and `memory` GB."""
+def fargate_price(cpu: float, memory: float, arch: str, disk: int = FREE_DISK) -> float:
+    """Estimated USD per hour for a Fargate task with `cpu` vCPUs, `memory` GB and `disk` GB of storage."""
     per_cpu, per_gb = FARGATE_PRICES[arch]
-    return cpu * per_cpu + memory * per_gb
+    return cpu * per_cpu + memory * per_gb + max(0, disk - FREE_DISK) * DISK_PRICE
 
 
 def _set_task_protection(agent_uri: str, enabled: bool):
@@ -926,6 +930,8 @@ def _pool_resources(
                 "Family": queue,
                 "Cpu": str(round(pool.cpu * 1024)),
                 "Memory": str(round(pool.memory * 1024)),
+                # Left out at the default, so pools that don't set it keep their task definitions
+                **({"EphemeralStorage": {"SizeInGiB": pool.disk}} if pool.disk > FREE_DISK else {}),
                 "NetworkMode": "awsvpc",
                 "RequiresCompatibilities": ["FARGATE"],
                 "RuntimePlatform": {
@@ -1080,6 +1086,11 @@ def build_template(
     for pool in pools:
         if len(queue_name(stack, pool.pool_name)) > 76:  # room for the "-dlq" suffix
             raise DeployError(f"Pool name {pool.pool_name!r} is too long for project {stack!r}.")
+        if not (isinstance(pool.disk, int) and 0 < pool.disk <= MAX_DISK):
+            raise DeployError(
+                f"Pool {pool.pool_name!r} asks for disk={pool.disk!r}: Fargate gives workers a whole number of GB, "
+                f"at most {MAX_DISK}. For more, keep files in S3."
+            )
 
     env = {
         "TASKBIRD_APP": app,

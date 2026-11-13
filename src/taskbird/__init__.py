@@ -79,6 +79,8 @@ class Pool:
 
     - cpu: vCPUs per worker
     - memory: GB of memory per worker
+    - disk: GB of local disk per worker, for scratch files. On Fargate this
+      includes the image, and 20 GB comes free; more is billed
     - min_workers / max_workers: `min_workers=0` scales to zero when idle (cheap,
       cold starts); `min_workers>=1` stays warm (low latency)
     - idle_timeout: how long the queue must be empty before scaling down to `min_workers`
@@ -95,6 +97,7 @@ class Pool:
         *,
         cpu: float = 0.25,
         memory: float = 0.5,
+        disk: int = 20,
         min_workers: int = 0,
         max_workers: int = 1,
         idle_timeout: timedelta = timedelta(minutes=5),
@@ -108,6 +111,7 @@ class Pool:
         self.pool_name = pool_name
         self.cpu = cpu
         self.memory = memory
+        self.disk = disk
         self.min_workers = min_workers
         self.max_workers = max_workers
         self.idle_timeout = idle_timeout

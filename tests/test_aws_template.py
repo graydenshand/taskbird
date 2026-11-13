@@ -103,3 +103,22 @@ def test_bad_permissions_are_rejected(pools, config):
 
     with pytest.raises(DeployError):
         find_permissions(config, pools)
+
+
+def task_definition(template, pool_id):
+    return template["Resources"][f"{pool_id}TaskDefinition"]["Properties"]
+
+
+def test_pools_get_the_disk_they_ask_for(pools):
+    taskbird.Pool("small"), taskbird.Pool("big", disk=150)
+    template = build(pools)
+    # Left out at Fargate's default, so existing task definitions don't change
+    assert "EphemeralStorage" not in task_definition(template, "Small")
+    assert task_definition(template, "Big")["EphemeralStorage"] == {"SizeInGiB": 150}
+
+
+@pytest.mark.parametrize("disk", [0, 201, 50.5])
+def test_disk_fargate_cant_give_is_rejected(pools, disk):
+    taskbird.Pool("big", disk=disk)
+    with pytest.raises(DeployError, match="disk="):
+        build(pools)

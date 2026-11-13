@@ -116,6 +116,7 @@ def _pool_json(pool: Pool) -> dict:
         "name": pool.pool_name,
         "cpu": pool.cpu,
         "memory": pool.memory,
+        "disk": pool.disk,
         "min_workers": pool.min_workers,
         "max_workers": pool.max_workers,
         "tasks": [

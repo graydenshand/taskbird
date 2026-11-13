@@ -277,7 +277,7 @@ function renderPools() {
       el("h2", {}, pool.name),
       pool.deleted ? deletedTag("No longer defined by the app; known from its runs") : null),
     pool.deleted ? null : el("div", { class: "pool-meta" },
-      `${pool.cpu} vCPU · ${pool.memory} GB · ${pool.min_workers}–${pool.max_workers} workers`),
+      `${pool.cpu} vCPU · ${pool.memory} GB · ${pool.disk} GB disk · ${pool.min_workers}–${pool.max_workers} workers`),
     pool.deleted ? null : poolStatusLine(pool.name),
     pool.tasks.map((task) => {
       const key = taskKey(pool.name, task.name);

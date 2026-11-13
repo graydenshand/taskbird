@@ -45,10 +45,11 @@ def pong():
 def happy_new_year():
     print("Happy new year!")
 
-# Don't schedule, manual triggers only
+# Manual triggers only, can take inputs
 @pool.task()
-def manual_only():
-    print("This task only runs when queued by hand.")
+def manual_only(file: str):
+    with open(file, "r") as f:
+        print(f.read())
 ```
 
 `schedule` takes one of:
@@ -103,7 +104,7 @@ stopping), and its queued and in progress runs. Locally, only the queue is count
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
 
 For deployed runs, the UI shows an estimated cost: the run's duration at its worker's Fargate price, based on the
-pool's `cpu` and `memory` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
+pool's `cpu`, `memory` and `disk` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
 run counts. It leaves out time workers spend idle (e.g. with `min_workers >= 1`), the scheduler Lambda, S3, SQS and
 CloudWatch. Every AWS resource is tagged `taskbird:project`, and pool services `taskbird:pool`, so activating those
 tags as cost allocation tags in the Billing console gives you actual costs in Cost Explorer.
@@ -341,11 +342,16 @@ pool = taskbird.Pool(
     "etl",
     cpu=1,
     memory=2,
+    disk=50,
     min_workers=0,
     max_workers=10,
     idle_timeout=timedelta(minutes=10),
 )
 ```
+
+`disk` is the GB of local disk each worker gets for scratch files (default 20, at most 200). On Fargate it also holds
+the image, so a large image leaves less room for your tasks. The first 20 GB is free; beyond that it's billed per
+GB-hour, a small fraction of the CPU and memory price. For more than 200 GB, stream files to and from S3.
 
 Each pool's workers run with their own IAM role, which can already do what taskbird needs. Grant access to your
 other AWS resources in `pyproject.toml`, with managed policy ARNs, inline statements, or both. Permissions under

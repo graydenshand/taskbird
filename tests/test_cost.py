@@ -62,3 +62,17 @@ def test_aws_only_prices_fargate_workers(pools, monkeypatch):
     monkeypatch.setenv("ECS_AGENT_URI", "http://169.254.170.2/api/task")
     monkeypatch.setattr("platform.machine", lambda: "aarch64")
     assert aws.hourly_price(pool) == fargate_price(0.25, 0.5, "ARM64")
+
+
+def test_fargate_price_counts_disk_beyond_the_free_20_gb():
+    base = fargate_price(1, 2, "X86_64")
+    assert fargate_price(1, 2, "X86_64", disk=20) == base
+    assert fargate_price(1, 2, "X86_64", disk=120) == pytest.approx(base + 100 * 0.000111)
+
+
+def test_aws_prices_a_pools_disk(pools, monkeypatch):
+    pool = taskbird.Pool("default", disk=100)
+    aws = AWSBackend.__new__(AWSBackend)
+    monkeypatch.setenv("ECS_AGENT_URI", "http://169.254.170.2/api/task")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    assert aws.hourly_price(pool) == fargate_price(0.25, 0.5, "X86_64", 100)
