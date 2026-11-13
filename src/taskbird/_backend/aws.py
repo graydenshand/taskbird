@@ -32,6 +32,7 @@ import json
 import math
 import mimetypes
 import os
+import platform
 import re
 import sys
 import threading
@@ -83,6 +84,13 @@ MAX_PROTECTION = 2880
 # Runs the scheduler queued, published per pool so scaling sees them right away
 METRIC_NAMESPACE = "taskbird"
 QUEUED_METRIC = "Queued"
+
+# Fargate Linux on-demand prices in us-east-1, USD per vCPU-hour and per GB-hour.
+# Run costs are estimated with these in every region; most regions cost a little more.
+FARGATE_PRICES = {
+    "X86_64": (0.04048, 0.004445),
+    "ARM64": (0.03238, 0.00356),
+}
 
 MISSING_QUEUE_CODES = ("QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue")
 
@@ -341,6 +349,13 @@ class AWSBackend(Backend):
         finally:
             _set_task_protection(agent, False)
 
+    def hourly_price(self, pool: Pool) -> float | None:
+        # Only a worker knows its own architecture (the image's), and only in Fargate is it priced so
+        if "ECS_AGENT_URI" not in os.environ:
+            return None
+        arch = "ARM64" if platform.machine().lower() in ("aarch64", "arm64") else "X86_64"
+        return fargate_price(pool.cpu, pool.memory, arch)
+
     def wake(self, pool: Pool, queued: int):
         """Make sure an autoscaled pool will pick up runs that were just queued.
 
@@ -392,6 +407,12 @@ class AWSBackend(Backend):
                 return None
             raise
         return last_tick
+
+
+def fargate_price(cpu: float, memory: float, arch: str) -> float:
+    """Estimated USD per hour for a Fargate task with `cpu` vCPUs and `memory` GB."""
+    per_cpu, per_gb = FARGATE_PRICES[arch]
+    return cpu * per_cpu + memory * per_gb
 
 
 def _set_task_protection(agent_uri: str, enabled: bool):

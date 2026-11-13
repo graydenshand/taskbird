@@ -169,6 +169,10 @@ class Backend(ABC):
     def run_store(self) -> RunStore:
         """The run history store."""
 
+    def hourly_price(self, pool: Pool) -> float | None:
+        """Estimated USD per hour for one of `pool`'s workers, where this process runs; None if unknown."""
+        return None
+
     def wake(self, pool: Pool, queued: int) -> None:
         """Make sure `pool` will pick up `queued` runs that were just queued."""
 

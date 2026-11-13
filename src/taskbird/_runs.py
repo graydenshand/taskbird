@@ -53,6 +53,9 @@ class TaskRun:
     # Keyword arguments for the task function, as JSON values. Records from
     # before inputs existed have none, so they default to empty.
     inputs: dict = field(default_factory=dict)
+    # Estimated compute cost in USD: run time at the worker's hourly price.
+    # None where there's no price, e.g. locally.
+    cost: float | None = None
 
     @classmethod
     def new(
@@ -83,6 +86,11 @@ class TaskRun:
 
     def failed(self, error: str) -> TaskRun:
         return replace(self, status=Status.FAILED, finished_at=utcnow(), error=error)
+
+    def priced(self, hourly: float) -> TaskRun:
+        """This finished run, with its cost at `hourly` USD per hour of run time."""
+        hours = (self.finished_at - self.started_at).total_seconds() / 3600
+        return replace(self, cost=hours * hourly)
 
     def to_json(self) -> str:
         data = asdict(self)

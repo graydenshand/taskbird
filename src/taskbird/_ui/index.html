@@ -55,6 +55,7 @@
   .stats { display: flex; gap: 10px; margin-bottom: 16px; }
   .stat { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; cursor: pointer; }
   .stat.active { border-color: var(--accent); }
+  .stat.static { cursor: default; }
   .stat .label { font-size: 12px; color: var(--muted); }
   .stat .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
@@ -191,6 +192,9 @@ function fmtAgo(iso) {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return new Date(iso).toLocaleString();
 }
+
+/** An estimated cost in USD: cents for most, fractions of a cent for short runs. */
+const fmtCost = (usd) => (usd === null || usd === undefined ? "—" : usd > 0 && usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
 
 const span = (a, b) => (a && b ? new Date(b) - new Date(a) : null);
 
@@ -362,10 +366,18 @@ function renderStats() {
     ["running", "Running", count("running")],
     ["queued", "Queued", count("queued")],
   ];
-  $("stats").replaceChildren(...stats.map(([status, label, value]) =>
+  // Only runs on a priced worker (deployed ones) have a cost
+  const priced = runs.filter((r) => r.cost !== null && r.cost !== undefined);
+  const cost = priced.length ? el("div", {
+      class: "stat static",
+      title: `Compute for ${priced.length} finished run${priced.length === 1 ? "" : "s"}: run time at the worker's Fargate price. Excludes idle workers and other services.`,
+    },
+    el("div", { class: "label" }, "Est. cost"),
+    el("div", { class: "value" }, fmtCost(priced.reduce((sum, r) => sum + r.cost, 0)))) : null;
+  fill($("stats"), stats.map(([status, label, value]) =>
     el("div", { class: `stat${state.status === status ? " active" : ""}`, onclick: () => { state.status = status; render(); } },
       el("div", { class: "label" }, status ? el("span", { class: "status" }, el("span", { class: `dot ${status}` }), label) : label),
-      el("div", { class: "value" }, value))));
+      el("div", { class: "value" }, value))), cost);
 }
 
 function renderToolbar() {
@@ -384,7 +396,8 @@ function detailRow(run) {
   const hasInputs = Object.keys(run.inputs ?? {}).length > 0;
   const task = !taskDeleted(run.pool, run.task) && state.project.pools.find((p) => p.name === run.pool).tasks.find((t) => t.name === run.task);
   return el("tr", { class: "detail" }, el("td", { colspan: 6 },
-    el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")])),
+    el("dl", {}, fields.map(([k, v]) => [el("dt", {}, k), el("dd", {}, v ? (k === "Run id" || k === "Pool" ? v : new Date(v).toLocaleString()) : "—")]),
+      run.cost !== null && run.cost !== undefined ? [el("dt", {}, "Est. cost"), el("dd", {}, fmtCost(run.cost))] : null),
     hasInputs ? [el("div", { class: "log-label" }, "Inputs"), el("pre", { class: "log" }, JSON.stringify(run.inputs, null, 2))] : null,
     task ? el("div", { class: "detail-actions" },
       el("button", {

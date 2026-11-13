@@ -98,6 +98,12 @@ Use the built in user interface to view run history and manage the project.
 taskbird ui
 ```
 
+For deployed runs, the UI shows an estimated cost: the run's duration at its worker's Fargate price, based on the
+pool's `cpu` and `memory` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
+run counts. It leaves out time workers spend idle (e.g. with `min_workers >= 1`), the scheduler Lambda, S3, SQS and
+CloudWatch. Every AWS resource is tagged `taskbird:project`, and pool services `taskbird:pool`, so activating those
+tags as cost allocation tags in the Billing console gives you actual costs in Cost Explorer.
+
 ### Enqueue runs externally
 
 ```sh

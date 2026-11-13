@@ -48,6 +48,8 @@ class Worker:
                     run = run.failed(error)
                 else:
                     run = run.succeeded()
+            if (price := self.backend.hourly_price(self.pool)) is not None:
+                run = run.priced(price)
             self.run_store.put(run)
             if run.status is Status.SUCCEEDED:
                 # Before the ack: if the worker dies here, the upstream run is
