@@ -3,17 +3,21 @@
 ```python
 import os
 
+import requests
 import taskbird
 
-pool = taskbird.Pool('default')
+
+def alert_slack(run: taskbird.TaskRun):
+    # Called on a worker with the project's environment variables, after a run fails
+    requests.post(os.environ["SLACK_WEBHOOK_URL"], json={"text": f"{run.pool}.{run.task} failed"})
+
+
+pool = taskbird.Pool('default', failure_handler=alert_slack)
 
 @pool.task(schedule=timedelta(minutes=5))
 def check_the_weather():
     if raining():
         print("Still raining")
-    else:
-        # SDK provides hooks for common functionality like notifications
-        taskbird.notify.send_email("It's not raining anymore!", "admin@acme.co")
 
 
 @pool.task(schedule="0 * * * *")
@@ -34,6 +38,7 @@ def daily_report():
 
 import inspect
 import re
+from collections.abc import Callable
 from datetime import timedelta
 
 from ._attachments import attach
@@ -42,13 +47,30 @@ from ._inputs import InputError
 from ._runs import Status, TaskRun
 from ._schedule import Schedule, make_schedule
 
-__all__ = ["POOLS", "InputError", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
+__all__ = ["POOLS", "FailureHandler", "InputError", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
+
+FailureHandler = Callable[[TaskRun], object]
+"""Called with a run after it fails. See `Pool`."""
+
+
+def _check_failure_handler(handler):
+    if handler is not None and not callable(handler):
+        raise ValueError(f"failure_handler must be a function taking the failed TaskRun, got {handler!r}.")
+    return handler
 
 
 class Task:
     """A task definition."""
 
-    def __init__(self, func, pool_name, schedule: Schedule | None = None, run_after=None, upstream=None):
+    def __init__(
+        self,
+        func,
+        pool_name,
+        schedule: Schedule | None = None,
+        run_after=None,
+        upstream=None,
+        failure_handler: FailureHandler | None = None,
+    ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
         self.func = func
@@ -57,6 +79,8 @@ class Task:
         self.schedule = schedule
         self.run_after = run_after
         self.upstream = upstream
+        # The one that applies to this task: its own, else its pool's
+        self.failure_handler = failure_handler
 
     @property
     def qualified_name(self) -> str:
@@ -84,6 +108,13 @@ class Pool:
     - min_workers / max_workers: `min_workers=0` scales to zero when idle (cheap,
       cold starts); `min_workers>=1` stays warm (low latency)
     - idle_timeout: how long the queue must be empty before scaling down to `min_workers`
+    - failure_handler: called with the `TaskRun` of each of this pool's runs that
+      fails, e.g. to send an alert. A task's own `failure_handler` replaces it.
+
+    Failure handlers run on a worker in the pool, after the run is recorded as
+    failed, with the project's environment variables set, so they can read
+    their own secrets. What they print, and any exception they raise, goes to
+    the run's log; an exception never changes the run's status.
 
     Permissions are backend configuration, e.g. [tool.taskbird.aws] in pyproject.toml.
     """
@@ -101,6 +132,7 @@ class Pool:
         min_workers: int = 0,
         max_workers: int = 1,
         idle_timeout: timedelta = timedelta(minutes=5),
+        failure_handler: FailureHandler | None = None,
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -115,19 +147,28 @@ class Pool:
         self.min_workers = min_workers
         self.max_workers = max_workers
         self.idle_timeout = idle_timeout
+        self.failure_handler = _check_failure_handler(failure_handler)
         self.tasks = []
         POOLS.append(self)
 
-    def task(self, schedule=None, run_after=None, tz: str | None = None):
+    def task(
+        self,
+        schedule=None,
+        run_after=None,
+        tz: str | None = None,
+        failure_handler: FailureHandler | None = None,
+    ):
         """A decorator to define a task.
 
         - schedule: when to queue it, as a cron expression ("0 9 * * MON-FRI"),
           an interval (timedelta) or a single time (datetime)
         - tz: the IANA time zone cron expressions and naive datetimes are in; UTC by default
         - run_after: a task function; each successful run of it queues a run of this one
+        - failure_handler: called with the `TaskRun` of each run that fails, instead of the pool's
         """
         # Checked at definition, so mistakes fail at import rather than in the scheduler
         parsed = make_schedule(schedule, tz)
+        _check_failure_handler(failure_handler)
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -154,6 +195,7 @@ class Pool:
                     schedule=parsed,
                     run_after=run_after,
                     upstream=upstream,
+                    failure_handler=failure_handler or self.failure_handler,
                 )
             )
             return func

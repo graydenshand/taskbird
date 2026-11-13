@@ -94,3 +94,65 @@ def test_enqueue_unknown_or_ambiguous(project, ref, error):
 
     assert result.exit_code == 2
     assert error in result.output
+
+
+def _failed_run(root):
+    """A failed run of etl.ingest, with a log and an attachment, in the local target under `root`."""
+    import io
+
+    from taskbird import TaskRun
+    from taskbird._backend.local import LocalBackend
+    from taskbird._runs import utcnow
+
+    store = LocalBackend(root / ".taskbird").run_store
+    run = TaskRun.new("etl", "ingest", utcnow(), inputs={"path": "a.csv"}).started().failed("Traceback...\nBoom\n")
+    store.put(run)
+    store.put_log(run.run_id, "ingesting\nTraceback...\nBoom\n")
+    store.put_attachment(run.run_id, "report.pdf", io.BytesIO(b"%PDF"))
+    return run
+
+
+def test_runs_show(project, tmp_path):
+    project(APP)
+    run = _failed_run(tmp_path)
+
+    result = CliRunner().invoke(cli, ["runs", "show", run.run_id.upper()])
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert lines[0] == f"Run            {run.run_id}"
+    assert "Task           etl.ingest" in lines
+    assert "Status         failed" in lines
+    assert 'Inputs         {"path": "a.csv"}' in lines
+    assert "Attachments    report.pdf (4 bytes)" in lines
+    assert "Traceback...\nBoom\n" in result.output
+    assert lines[-1] == f"Output: taskbird --target local logs {run.run_id}"
+
+
+def test_logs(project, tmp_path):
+    project(APP)
+    run = _failed_run(tmp_path)
+
+    result = CliRunner().invoke(cli, ["logs", run.run_id])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "ingesting\nTraceback...\nBoom\n"
+
+
+@pytest.mark.parametrize("command", ["runs show", "logs"])
+def test_unknown_run_names_the_target(project, command):
+    project(APP)
+
+    result = CliRunner().invoke(cli, [*command.split(), "019a6f3c-1d2e-7b4a-9c8d-0e1f2a3b4c5d"])
+
+    assert result.exit_code == 1
+    assert "No run 019a6f3c-1d2e-7b4a-9c8d-0e1f2a3b4c5d on local. Use --target" in result.output
+
+
+def test_runs_show_rejects_bad_ids(project):
+    project(APP)
+
+    result = CliRunner().invoke(cli, ["runs", "show", "../etc/passwd"])
+
+    assert result.exit_code == 2
+    assert "isn't a run id" in result.output

@@ -64,6 +64,7 @@
   .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
   .chip { background: var(--hover); border-radius: 999px; padding: 1px 4px 1px 10px; color: var(--fg); font-family: var(--mono); font-size: 12px; }
   .chip button { border: 0; background: none; padding: 0 4px; }
+  #find { cursor: text; font-family: var(--mono); font-size: 12px; width: 22ch; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { font-size: 12px; color: var(--muted); font-weight: 500; }
@@ -84,6 +85,7 @@
   ul.files li { display: flex; gap: 10px; align-items: baseline; padding: 2px 0; }
   ul.files a { font-family: var(--mono); font-size: 12px; color: var(--fg); }
   .deploy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
+  .deploy[hidden] { display: none; }  /* display: flex would otherwise override hidden */
   .deploy .name { font-family: var(--mono); font-weight: 600; }
   .deploy .sep { color: var(--border); }
   .deploy .note { flex-basis: 100%; color: var(--muted); }
@@ -122,6 +124,8 @@
   <select id="env" title="Environment"></select>
   <span class="spacer"></span>
   <span id="status">Loading…</span>
+  <input id="find" type="search" placeholder="Find run id" spellcheck="false" autocomplete="off"
+    title="Part of a run id filters this window's runs; a whole id finds that run from any time">
   <select id="window" title="Time window">
     <option value="1">Last hour</option>
     <option value="6">Last 6 hours</option>
@@ -150,10 +154,16 @@ const TERMINAL = new Set(["succeeded", "failed"]);
 // env: the target shown; deployment: its /api/deployment answer (cloud targets only)
 // vars: the env's environment variables (secret values never leave the server), null until loaded
 // poolStatus: pool name -> its current workers and queue, from /api/pools (missing if not deployed)
+// find: the run id filter, lowercase; part of an id filters the window's runs, a whole id looks the run up
+// found / findError: the run a whole id found, from any time, or why it wasn't
+// openFound: a whole id to expand once it's found
 const state = {
   project: null, env: null, deployment: null, runs: [], poolStatus: {}, status: null, pool: null, task: null,
   open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null,
+  find: "", found: null, findError: null, openFound: null,
 };
+const RUN_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+const findingOne = () => RUN_ID.test(state.find);
 const DEPLOY_POLL_MS = 30000;
 const DEPLOY_POLL_BUSY_MS = 5000;  // while a deploy is in progress
 const withEnv = (path) => `${path}${path.includes("?") ? "&" : "?"}target=${encodeURIComponent(state.env)}`;
@@ -377,9 +387,42 @@ async function deleteVar(name, button) {
 }
 
 function filteredRuns() {
+  // A whole id finds one run, whatever the window and other filters
+  if (findingOne()) return state.found ? [state.found] : [];
   return state.runs.filter((run) =>
     (!state.task || taskKey(run.pool, run.task) === state.task) &&
-    (!state.pool || run.pool === state.pool));
+    (!state.pool || run.pool === state.pool) &&
+    (!state.find || run.run_id.includes(state.find)));
+}
+
+/** Filter by run id. A pasted alert line works too: a whole id in it is picked out. */
+function setFind(raw, { typed = false } = {}) {
+  const text = raw.trim().toLowerCase();
+  state.find = text.match(RUN_ID)?.[0] ?? text;
+  Object.assign(state, { found: null, findError: null, openFound: findingOne() ? state.find : null });
+  // Rewriting the box while someone types would move their cursor
+  if (!typed) $("find").value = state.find;
+  const url = new URL(location);
+  if (state.find) url.searchParams.set("run", state.find);
+  else url.searchParams.delete("run");
+  history.replaceState(null, "", url);
+  render();
+  if (findingOne()) findRun().then(() => { render(); return loadOpenLogs(); }).then(renderRuns, (e) => setStatus(e.message, true));
+}
+
+/** Look up the run a whole id names, from any time. */
+async function findRun() {
+  if (!findingOne() || notDeployed()) return;
+  const id = state.find, env = state.env;
+  try {
+    const { run } = await api(withEnv(`/api/runs/${id}`));
+    if (id !== state.find || env !== state.env) return;  // changed while this was loading
+    Object.assign(state, { found: run, findError: null });
+    if (state.openFound === id) { state.open.add(id); state.openFound = null; }
+  } catch (e) {
+    if (id !== state.find || env !== state.env) return;
+    Object.assign(state, { found: null, findError: e.message });
+  }
 }
 
 function renderStats() {
@@ -411,6 +454,7 @@ function renderToolbar() {
   if (state.pool) chips.push(el("span", { class: "chip" }, `pool ${state.pool}`, poolDeleted(state.pool) ? " (deleted)" : "", el("button", { title: "Clear", onclick: () => { state.pool = null; render(); } }, "×")));
   if (state.task) chips.push(el("span", { class: "chip" }, state.task, taskDeleted(...splitTaskKey(state.task)) ? " (deleted)" : "", el("button", { title: "Clear", onclick: () => { state.task = null; render(); } }, "×")));
   if (state.status) chips.push(el("span", { class: "chip" }, state.status, el("button", { title: "Clear", onclick: () => { state.status = null; render(); } }, "×")));
+  if (state.find) chips.push(el("span", { class: "chip" }, `run ${state.find}`, el("button", { title: "Clear", onclick: () => setFind("") }, "×")));
   $("toolbar").replaceChildren(...(chips.length ? ["Filtered by", ...chips] : []));
 }
 
@@ -487,7 +531,9 @@ async function loadLog(run) {
 }
 
 async function loadOpenLogs() {
-  const open = state.runs.filter((run) => state.open.has(run.run_id));
+  // The found run may be outside the window; by id, so it isn't loaded twice
+  const shown = new Map([...state.runs, ...(state.found ? [state.found] : [])].map((run) => [run.run_id, run]));
+  const open = [...shown.values()].filter((run) => state.open.has(run.run_id));
   await Promise.all([...open.map(loadLog), ...open.map(loadFiles)]);
 }
 
@@ -497,10 +543,13 @@ function renderRuns() {
   scrollPositions = new Map([...document.querySelectorAll("pre.log")].map((pre) => [pre.dataset.run, {
     top: pre.scrollTop, atBottom: pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4,
   }]));
-  const runs = filteredRuns().filter((run) => !state.status || run.status === state.status);
+  const runs = filteredRuns().filter((run) => findingOne() || !state.status || run.status === state.status);
   if (!runs.length) {
     const message = state.deployment?.error ? `Couldn't load runs from ${state.env}.`
-      : notDeployed() ? `Nothing is deployed to ${state.env} yet.` : "No runs in this window.";
+      : notDeployed() ? `Nothing is deployed to ${state.env} yet.`
+      : findingOne() ? state.findError ?? "Looking up run…"
+      : state.find ? `No runs in this window have "${state.find}" in their id. Paste a whole id to look further back.`
+      : "No runs in this window.";
     $("runs").replaceChildren(el("tr", {}, el("td", { colspan: 6, class: "empty" }, message)));
     return;
   }
@@ -613,6 +662,7 @@ async function refresh() {
     }
     if (env !== state.env) return;  // switched while this was loading
     Object.assign(state, { runs, poolStatus: pools });
+    await findRun();  // again each time, so the found run's status stays current
     await loadOpenLogs();
     render();
     setStatus(`Updated ${new Date().toLocaleTimeString()}`);
@@ -629,6 +679,8 @@ async function switchEnv(env) {
   history.replaceState(null, "", url);
   // Runs and logs belong to one environment; filters carry over
   Object.assign(state, { deployment: null, runs: [], poolStatus: {}, open: new Set(), logs: new Map(), files: new Map(), vars: null, varsError: null });
+  // A run id is looked up again in the new environment, and opened if it's there
+  Object.assign(state, { found: null, findError: null, openFound: findingOne() ? state.find : null });
   render();
   renderDeployment();
   renderVars();
@@ -708,7 +760,12 @@ async function main() {
   $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   $("env").addEventListener("change", (e) => switchEnv(e.target.value));
   $("window").addEventListener("change", refresh);
-  const requested = new URL(location).searchParams.get("env");
+  $("find").addEventListener("input", (e) => setFind(e.target.value, { typed: true }));
+  const params = new URL(location).searchParams;
+  // e.g. from `taskbird ui --run <id>`; looked up once the environment is chosen
+  state.find = (params.get("run") ?? "").trim().toLowerCase();
+  $("find").value = state.find;
+  const requested = params.get("env");
   await switchEnv(names.includes(requested) ? requested : state.project.target);
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
 }

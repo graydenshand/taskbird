@@ -17,7 +17,8 @@ A taskbird `Pool` is an autoscaling worker group that consumes tasks from a queu
 ```python
 import taskbird
 
-pool = taskbird.Pool("default")
+default = taskbird.Pool("default")
+big = taskbird.Pool("big", cpu=16, memory=64, min_workers=0, max_workers=10)
 ```
 
 ### Tasks
@@ -25,28 +26,30 @@ pool = taskbird.Pool("default")
 Tasks are python functions that run on a Pool.
 
 ```python
+
+default = taskbird.Pool("default")
 # Run on a cron schedule: weekdays at 9am New York time
-@pool.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
+@default.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
 def standup_reminder():
     print("Standup in 15 minutes")
 
 # Run on an interval
-@pool.task(schedule=timedelta(hours=1))
+@default.task(schedule=timedelta(hours=1))
 def ping():
     print("ping")
 
 # Run after another task
-@pool.task(run_after=ping)
+@default.task(run_after=ping)
 def pong():
     print("pong")
 
 # Run once at a specific time
-@pool.task(schedule=datetime(2028, 1, 1, 0, 0), tz="Europe/London")
+@default.task(schedule=datetime(2028, 1, 1, 0, 0), tz="Europe/London")
 def happy_new_year():
     print("Happy new year!")
 
 # Manual triggers only, can take inputs
-@pool.task()
+@default.task()
 def manual_only(file: str):
     with open(file, "r") as f:
         print(f.read())
@@ -102,6 +105,10 @@ taskbird ui
 Under each pool, the UI shows what it's doing right now: its running workers (and any autoscaling is starting or
 stopping), and its queued and in progress runs. Locally, only the queue is counted. For a deployed pool, the
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
+
+The "Find run id" box filters the list to runs whose id contains what you type. A whole id (or a pasted line
+containing one, such as a [failure alert](#failure-alerts)) finds that run from any time, not just the window shown,
+and opens it. `taskbird ui --run <run_id>` opens the UI on that run.
 
 For deployed runs, the UI shows an estimated cost: the run's duration at its worker's Fargate price, based on the
 pool's `cpu`, `memory` and `disk` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
@@ -279,12 +286,60 @@ as SecureStrings, the rest as Strings. Standard parameters are free. Workers
 can read them, and the scheduler can't. They can be set before the first
 deploy, and `taskbird destroy` deletes them.
 
+## Failure alerts
+
+To hear about failed runs, give a pool or a task a `failure_handler`: a
+function that's called with the failed `TaskRun`. taskbird doesn't send alerts
+itself, so the handler posts wherever you want them, e.g. a Slack webhook:
+
+```python
+import os
+
+import requests
+import taskbird
+
+
+def alert_slack(run: taskbird.TaskRun):
+    # Deployed workers have TASKBIRD_TARGET set to the target they run on
+    target = os.environ.get("TASKBIRD_TARGET", "local")
+    text = (
+        f"{run.pool}.{run.task} failed: {run.error.splitlines()[-1]}\n"
+        f"taskbird --target {target} runs show {run.run_id}"
+    )
+    requests.post(os.environ["SLACK_WEBHOOK_URL"], json={"text": text}, timeout=10)
+
+
+etl = taskbird.Pool("etl", failure_handler=alert_slack)
+
+
+@etl.task(schedule="@daily", failure_handler=page_oncall)  # replaces the pool's handler
+def nightly_load(): ...
+```
+
+The handler gets the run's pool, task, run id, inputs, times and `error` (the
+task's traceback). Its `run_id` finds the run again later, with
+`taskbird runs show <run_id>`, `taskbird logs <run_id>` or `taskbird ui --run <run_id>` (see [Monitoring](#monitoring)).
+It runs on a worker in the task's pool, after the run is
+recorded as failed, with the target's [environment variables](#environment-variables)
+set, so it can read its own secrets (`taskbird env set SLACK_WEBHOOK_URL`).
+It works the same with `taskbird start`, so you can try it locally.
+
+What the handler prints is added to the end of the run's log. If it raises, the
+traceback goes there and to the worker's output; the run stays failed, and the
+handler isn't called again.
+
+Not covered yet: runs whose worker dies mid-run (e.g. out of memory), and
+failures to import your code at all, call no handler.
+
 ## Monitoring
 
 ```sh
 taskbird tasks               # list every task, as <pool>.<task>, and what triggers it
 taskbird ui                  # browse run history for the local target
 taskbird --target prod ui    # ... or a deployment, using your own AWS credentials
+taskbird runs show <run_id>  # one run: status, times, inputs, attachments, error
+taskbird logs <run_id>       # one run's output
+taskbird ui --run <run_id>   # the UI, opened on one run
 ```
 
 Serves a page on localhost that lists recent runs, shows their errors, and can

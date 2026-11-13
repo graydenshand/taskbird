@@ -1,13 +1,15 @@
 import json
+import re
 import sys
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 
 import click
 
-from taskbird import Pool
+from taskbird import Pool, TaskRun
 from taskbird._backend import make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, check_var_name
 from taskbird._config import (
@@ -191,6 +193,92 @@ def enqueue(project: Project, task_ref: str, pairs: tuple[str, ...], raw_json: s
     click.echo(f"Queued {task.qualified_name} as {run.run_id}")
 
 
+RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _run_id(ctx, param, value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip().lower()
+    if not RUN_ID.fullmatch(value):
+        raise click.BadParameter(f"{value!r} isn't a run id, e.g. 019a6f3c-1d2e-7b4a-9c8d-0e1f2a3b4c5d.")
+    return value
+
+
+def _get_run(project: Project, run_id: str) -> TaskRun:
+    """The run with this id on the project's target; an error naming the target if there isn't one."""
+    try:
+        run = project.backend.run_store.get(run_id)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    if run is None:
+        # Ids are unique across targets, so the likeliest mistake is the wrong one
+        raise click.ClickException(f"No run {run_id} on {project.target.name}. Use --target to look elsewhere.")
+    return run
+
+
+def _when(t: datetime | None) -> str:
+    return t.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if t is not None else "-"
+
+
+@cli.group()
+def runs():
+    """Look up runs."""
+
+
+@runs.command("show")
+@click.argument("run_id", callback=_run_id)
+@click.pass_obj
+def runs_show(project: Project, run_id: str):
+    """Show a run by its id: status, times, inputs, attachments and error."""
+    run = _get_run(project, run_id)
+    try:
+        attachments = project.backend.run_store.list_attachments(run_id)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    rows = [
+        ("Run", run.run_id),
+        ("Task", f"{run.pool}.{run.task}"),
+        ("Status", run.status.value),
+        ("Scheduled for", _when(run.scheduled_for)),
+        ("Queued", _when(run.queued_at)),
+        ("Started", _when(run.started_at)),
+        ("Finished", _when(run.finished_at)),
+    ]
+    if run.started_at is not None and run.finished_at is not None:
+        rows.append(("Duration", str(run.finished_at - run.started_at).split(".")[0]))
+    if run.triggered_by is not None:
+        rows.append(("Triggered by", run.triggered_by))
+    if run.inputs:
+        rows.append(("Inputs", json.dumps(run.inputs)))
+    if run.cost is not None:
+        rows.append(("Cost", f"${run.cost:.4f}"))
+    for i, attachment in enumerate(attachments):
+        rows.append(("Attachments" if i == 0 else "", f"{attachment.name} ({attachment.size} bytes)"))
+    width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        click.echo(f"{label:<{width}}  {value}")
+    if run.error:
+        click.echo(f"\n{run.error.rstrip()}")
+    click.echo(f"\nOutput: taskbird --target {project.target.name} logs {run.run_id}")
+
+
+@cli.command()
+@click.argument("run_id", callback=_run_id)
+@click.pass_obj
+def logs(project: Project, run_id: str):
+    """Print a run's output, as saved so far."""
+    run = _get_run(project, run_id)
+    try:
+        text = project.backend.run_store.get_log(run_id)
+    except BackendError as e:
+        raise click.ClickException(str(e)) from e
+    if text is None:
+        click.echo(f"No output saved for {run.pool}.{run.task} ({run.status.value}).", err=True)
+        return
+    click.echo(text, nl=not text.endswith("\n"))
+
+
 @cli.group()
 def env():
     """Manage the environment variables tasks run with.
@@ -276,12 +364,13 @@ def env_delete(project: Project, name: str):
 @cli.command()
 @click.option("--port", default=8642, show_default=True)
 @click.option("--no-browser", is_flag=True, help="Don't open the UI in a browser.")
+@click.option("--run", "run_id", callback=_run_id, help="Open the UI on this run, found by its id.")
 @click.pass_obj
-def ui(project: Project, port: int, no_browser: bool):
+def ui(project: Project, port: int, no_browser: bool, run_id: str | None):
     """Serve a local web UI for browsing runs and triggering tasks."""
     from taskbird._ui import serve
 
-    serve(project, port=port, open_browser=not no_browser)
+    serve(project, port=port, open_browser=not no_browser, run_id=run_id)
 
 
 def _require_cloud(project: Project, command: str):

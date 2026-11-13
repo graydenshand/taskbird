@@ -1,7 +1,4 @@
 import io
-import threading
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -9,9 +6,7 @@ import taskbird
 from taskbird import Status
 from taskbird._attachments import check_attachment_name
 from taskbird._scheduler import enqueue
-from taskbird._ui import App, make_handler
 from taskbird._worker import Worker
-from taskbird.cli import Project
 
 
 @pytest.fixture
@@ -106,26 +101,6 @@ def test_good_names(name):
 def test_bad_names(name):
     with pytest.raises(ValueError):
         check_attachment_name(name)
-
-
-@pytest.fixture
-def ui(tmp_path, pools):
-    """A running UI server for a local project in tmp_path, and a function to GET from it."""
-    project = Project(root=tmp_path, app="app", name=None, pools=pools)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(App(project), set()))
-    port = server.server_address[1]
-    server.RequestHandlerClass = make_handler(App(project), {f"127.0.0.1:{port}"})
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-
-    def get(path):
-        conn = HTTPConnection("127.0.0.1", port)
-        conn.request("GET", path)
-        response = conn.getresponse()
-        return response, response.read()
-
-    yield get
-    server.shutdown()
-    server.server_close()
 
 
 def test_ui_lists_and_downloads_attachments(run_task, ui):

@@ -29,12 +29,14 @@ _install_lock = threading.Lock()
 class RunLog:
     """The output of one run, keeping only the tail if it gets long."""
 
-    def __init__(self, limit: int = MAX_LOG_CHARS):
+    def __init__(self, limit: int = MAX_LOG_CHARS, initial: str = ""):
         self.limit = limit
         self._text = ""
         self._dropped = 0
         self._lock = threading.Lock()
         self.version = 0  # bumped on every write, so flushes can skip unchanged logs
+        if initial:
+            self.write(initial)
 
     def write(self, s: str):
         with self._lock:
@@ -95,15 +97,15 @@ def _install():
 
 
 @contextmanager
-def capture(save: Callable[[str], None], interval: float = FLUSH_INTERVAL):
+def capture(save: Callable[[str], None], interval: float = FLUSH_INTERVAL, initial: str = ""):
     """Capture this thread's output into a RunLog, saving it as it grows.
 
-    `save` is called with the whole log every `interval` seconds while it's
-    changing, and once more at the end. Failing to save is reported but never
-    fails the run.
+    The log starts with `initial`, to add to one saved earlier. `save` is
+    called with the whole log every `interval` seconds while it's changing,
+    and once more at the end. Failing to save is reported but never fails the run.
     """
     _install()
-    log = RunLog()
+    log = RunLog(initial=initial)
     saved = -1
     save_lock = threading.Lock()
 

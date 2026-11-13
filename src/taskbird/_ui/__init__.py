@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from taskbird.cli import Project
 
 # Run ids are uuids; anything else is refused before it reaches a file path or S3 key
+RUN_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})")
 LOG_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/log")
 ATTACHMENTS_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments")
 ATTACHMENT_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments/(?P<name>[^/]+)")
@@ -83,6 +84,18 @@ class RunCache:
                 if run is not None:
                     self._runs[run.run_id] = run
             return [self._runs[run_id] for run_id in ids if run_id in self._runs]
+
+    def get(self, run_id: str) -> TaskRun | None:
+        """One run by id, from any time: for finding a run outside the window."""
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None and run.status in TERMINAL:
+                return run
+        run = self.backend.run_store.get(run_id)
+        if run is not None:
+            with self._lock:
+                self._runs[run_id] = run
+        return run
 
     def log(self, run_id: str) -> str | None:
         """A run's output. Cached once the run has finished, since it's complete then."""
@@ -284,6 +297,12 @@ def make_handler(app: App, allowed_hosts: set[str]):
                     self._send(HTTPStatus.OK, page, "text/html; charset=utf-8")
                 elif url.path == "/api/project":
                     self._json(HTTPStatus.OK, app.info)
+                elif match := RUN_PATH.fullmatch(url.path):
+                    run = app.envs.runs(target).get(match["run_id"])
+                    if run is None:
+                        self._json(HTTPStatus.NOT_FOUND, {"error": f"No run {match['run_id']} on {target}."})
+                    else:
+                        self._json(HTTPStatus.OK, {"run": _run_json(run)})
                 elif match := LOG_PATH.fullmatch(url.path):
                     text = app.envs.runs(target).log(match["run_id"])
                     if text is None:
@@ -406,7 +425,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
     return Handler
 
 
-def serve(project: Project, port: int, open_browser: bool = True):
+def serve(project: Project, port: int, open_browser: bool = True, run_id: str | None = None):
     app = App(project)
     allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
     # Loopback only: the UI acts with the user's own credentials
@@ -414,7 +433,9 @@ def serve(project: Project, port: int, open_browser: bool = True):
     url = f"http://localhost:{port}"
     print(f"taskbird ui for {app.info['name']} ({project.target.name}) at {url}  (Ctrl+C to stop)")
     if open_browser:
-        threading.Timer(0.3, webbrowser.open, [url]).start()
+        # The page reads env and run from its URL, to open on that run
+        page = f"{url}/?env={quote(project.target.name)}&run={run_id}" if run_id else url
+        threading.Timer(0.3, webbrowser.open, [page]).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
