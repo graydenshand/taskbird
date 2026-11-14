@@ -128,7 +128,8 @@ class DirRunStore(RunStore):
     """Run records as one JSON file per run, with its output in a .log file
     and its attachments in a .files directory beside it.
 
-    The open runs index is an empty file per run, at open/<pool>/<task>/<run_id>.
+    The open runs index is an empty file per run, at open/<pool>/<task>/<run_id>,
+    and a task's max_active slots are a JSON list of run ids, at slots/<pool>/<task>.json.
     """
 
     def __init__(self, root: Path):
@@ -137,6 +138,7 @@ class DirRunStore(RunStore):
         self.heartbeat_dir = root / "heartbeats"
         self.heartbeat_dir.mkdir(exist_ok=True)
         self.open_dir = root / "open"
+        self.slots_dir = root / "slots"
 
     @contextmanager
     def _locked(self):
@@ -185,6 +187,20 @@ class DirRunStore(RunStore):
 
     def close(self, pool: str, task: str, run_id: str) -> None:
         self._open_path(pool, task, run_id).unlink(missing_ok=True)
+
+    def update_slots(self, pool: str, task: str, change: Callable[[list[str]], list[str] | None]) -> list[str]:
+        path = self.slots_dir / pool / f"{task}.json"
+        with self._locked():
+            try:
+                holders = json.loads(path.read_text())
+            except FileNotFoundError:
+                holders = []
+            changed = change(holders)
+            if changed is None:
+                return holders
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, json.dumps(changed))
+            return changed
 
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
         _atomic_write(self.heartbeat_dir / f"{heartbeat.run_id}.json", heartbeat.to_json())

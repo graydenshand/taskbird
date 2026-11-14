@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from taskbird import Pool, Task, TaskRun
 from taskbird._backend.abc import Backend, Queue, RunStore
 from taskbird._inputs import check_inputs
-from taskbird._runs import Status, run_id_time, utcnow
+from taskbird._runs import TERMINAL, Status, run_id_time, utcnow
 
 UNWRITTEN_GRACE = timedelta(minutes=10)
 """How long an open runs index entry can wait for its record before it's taken for one whose writer stopped."""
@@ -46,6 +46,37 @@ def unfinished_runs(run_store: RunStore, pool: str, task: str, now: datetime | N
         else:
             found.append(run)
     return found
+
+
+def take_slot(run_store: RunStore, run: TaskRun, limit: int) -> bool:
+    """Take one of the `limit` slots of a run's task for it, before it starts. False if they're all taken.
+
+    A slot whose run has ended (e.g. its worker died, and the watchdog marked it
+    failed) is freed when a run needs it. Taking a slot the run already holds succeeds.
+    """
+
+    def ended(run_id: str) -> bool:
+        holder = run_store.get(run_id)
+        return holder is None or holder.status in TERMINAL
+
+    def take(holders: list[str]) -> list[str] | None:
+        if run.run_id in holders:
+            return None
+        if len(holders) >= limit:
+            # Only read the holders' records when they seem to fill every slot
+            holders = [h for h in holders if not ended(h)]
+            if len(holders) >= limit:
+                return None
+        return [*holders, run.run_id]
+
+    return run.run_id in run_store.update_slots(run.pool, run.task, take)
+
+
+def free_slot(run_store: RunStore, run: TaskRun) -> None:
+    """Give up the slot a run holds, if it holds one."""
+    run_store.update_slots(
+        run.pool, run.task, lambda holders: [h for h in holders if h != run.run_id] if run.run_id in holders else None
+    )
 
 
 def put_queued(run_store: RunStore, queue: Queue, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
@@ -129,8 +160,9 @@ class Scheduler:
     def tick(self, now: datetime | None = None) -> list[TaskRun]:
         """Enqueue every run that came due since the previous tick.
 
-        Returns the runs it queued. A run whose task has `overlap="skip"` and an
-        unfinished run isn't queued or recorded; the scheduler only prints that it skipped it.
+        Returns the runs it queued. A run whose task has `capacity_policy="skip"` and
+        `max_active` unfinished runs already isn't queued or recorded; the scheduler
+        only prints that it skipped it.
         """
         now = now or utcnow()
         store = self.backend.run_store
@@ -141,9 +173,15 @@ class Scheduler:
                 scheduled_for = due_at(task, self.last_tick, now)
                 if scheduled_for is None:
                     continue
-                if task.overlap == "skip" and (unfinished := unfinished_runs(store, pool.pool_name, task.name, now)):
-                    print(f"Skipped {task.qualified_name} for {scheduled_for}: {unfinished[0].run_id} hasn't finished")
-                    continue
+                if task.max_active is not None and task.capacity_policy == "skip":
+                    unfinished = unfinished_runs(store, pool.pool_name, task.name, now)
+                    if len(unfinished) >= task.max_active:
+                        ids = ", ".join(run.run_id for run in unfinished)
+                        print(
+                            f"Skipped {task.qualified_name} for {scheduled_for}: it's at max_active={task.max_active}"
+                            f" with unfinished runs {ids}"
+                        )
+                        continue
                 run = TaskRun.new(pool.pool_name, task.name, scheduled_for, scheduled=True)
                 put_queued(store, queue, run)
                 runs.append(run)

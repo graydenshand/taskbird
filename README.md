@@ -65,36 +65,51 @@ def manual_only(file: str):
 
 If the scheduler misses several times, for example while it isn't running, only the latest one runs.
 
-### When the previous run hasn't finished
+### How many runs at once
 
-By default, a scheduled run that comes due while the task's previous run is still
-queued, running, or waiting to be [retried](#retries) is skipped: it isn't queued,
-and nothing is added to the run history (the scheduler's output says it skipped it). So an
-hourly task that takes 90 minutes runs every other hour, never twice at once, and a
-backlog doesn't build up while a pool is busy or scaling up from zero.
+A task with a `schedule` or `run_after` runs one run at a time. If a scheduled run comes
+due while the task's previous run is still queued, running, or waiting to be
+[retried](#retries), it's skipped: it isn't queued, and nothing is added to the run
+history (the scheduler's output says it skipped it). So an hourly task that takes 90
+minutes runs every other hour, never twice at once, and a backlog doesn't build up while
+a pool is busy or scaling up from zero.
 
-`overlap` changes this, per task or for a whole pool:
+Two settings change this:
 
 ```python
-@etl.task(schedule="@hourly", overlap="queue")
+# Up to 3 at once; scheduled runs past that are skipped
+@etl.task(schedule="*/5 * * * *", max_active=3)
+def poll_inbox(): ...
+
+
+# Every hour gets a run, one at a time, even if they fall behind
+@etl.task(schedule="@hourly", capacity_policy="queue")
 def append_events(): ...
+
+
+# Fanned out with taskbird.enqueue(), but no more than 4 at once, to go easy on the API
+@etl.task(max_active=4)
+def transcribe(video_id: str): ...
 ```
 
-- `"skip"` (the default): skip the run.
-- `"queue"`: queue it anyway. It waits until the earlier runs have finished, then runs,
-  so every scheduled time gets a run, one at a time, in the order they came due.
-- `"allow"`: queue it, and run it alongside the earlier ones if the pool has a free worker.
+- `max_active`: how many runs of the task may run at once, however they were queued. A
+  run past the limit waits in the queue until one finishes. 1 by default for tasks with a
+  `schedule` or `run_after`, and `None` (no limit, beyond the pool's `max_workers`) for
+  tasks you only queue yourself. `None` lets scheduled runs overlap.
+- `capacity_policy`: what a scheduled run does when it comes due while the task already
+  has `max_active` runs queued, running or waiting to be retried. `"skip"` (the default)
+  doesn't queue it. `"queue"` queues it to wait its turn, so every scheduled time gets a run.
 
-The earlier run can be one you queued yourself. `overlap` only decides what scheduled
-runs (and their retries) do: runs queued by hand, by `taskbird.enqueue()` or by
-`run_after` always start as soon as a worker is free, even while a scheduled run of the same
-task is going.
+Runs queued by hand, by `taskbird.enqueue()` or by `run_after` are never skipped: past
+the limit, they wait their turn. They count towards it too, so a run you queue yourself
+can cause the next scheduled run to be skipped.
 
-A run that's still waiting to start holds up the task's next scheduled runs as well, so a
-run of a task whose pool can't start workers (for example, one that's misconfigured) causes
-every later scheduled run to be skipped until it's [cancelled](#timeouts-and-cancelling).
-A run whose worker dies is marked failed within a few minutes (see [When a worker dies](#when-a-worker-dies)),
-so it doesn't hold up the task for long.
+A run that's waiting to start counts towards the limit as well, so a run of a task whose
+pool can't start workers (for example, one that's misconfigured) holds up the task until
+it's [cancelled](#timeouts-and-cancelling). A run whose worker dies is marked failed
+within a few minutes (see [When a worker dies](#when-a-worker-dies)), so it doesn't hold
+up the task for long. Waiting runs are tried again every 2 seconds locally and every 20
+seconds on AWS, roughly in the order they were queued (SQS doesn't guarantee it).
 
 ### Running locally
 
@@ -214,6 +229,9 @@ Inside a task, the run is queued straight away, so it runs even if the calling t
 afterwards. It records which run queued it. Outside a worker, in a script or notebook,
 `enqueue()` uses the same target as the CLI: `TASKBIRD_TARGET`, else `default_target`,
 else `local`.
+
+Runs of a task you only queue yourself, like `transcribe`, run as many at once as the pool
+has workers. Give it [`max_active`](#how-many-runs-at-once) to bound that.
 
 Prefer `run_after` when one task should always follow another: it's declared up front,
 so `taskbird tasks` shows it. The advice above about pipelines applies to `enqueue()` too.

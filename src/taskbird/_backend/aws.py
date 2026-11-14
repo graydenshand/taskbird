@@ -3,7 +3,8 @@
 - S3 bucket: run records (runs/<run_id>.json), their output
   (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>),
   heartbeats of running runs (heartbeats/<run_id>.json), an index of each
-  task's unfinished runs (open/<pool>/<task>/<run_id>) and scheduler state
+  task's unfinished runs (open/<pool>/<task>/<run_id>), the runs holding each
+  task's max_active slots (slots/<pool>/<task>.json) and scheduler state
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
@@ -114,6 +115,8 @@ ATTACHMENTS_PREFIX = "attachments/"
 HEARTBEATS_PREFIX = "heartbeats/"
 # The open runs index: an empty object per run, at open/<pool>/<task>/<run_id>
 OPEN_PREFIX = "open/"
+# Each task's max_active slots: a JSON list of the run ids holding them, at slots/<pool>/<task>.json
+SLOTS_PREFIX = "slots/"
 LAST_TICK_KEY = "scheduler/last_tick"
 CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict")
 
@@ -243,6 +246,34 @@ class S3RunStore(RunStore):
 
     def close(self, pool: str, task: str, run_id: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=self._open_key(pool, task, run_id))
+
+    def update_slots(self, pool: str, task: str, change) -> list[str]:
+        key = f"{SLOTS_PREFIX}{pool}/{task}.json"
+        # Conditional on the ETag, or on there being no record yet, like run records
+        for _ in range(10):
+            try:
+                response = self.s3.get_object(Bucket=self.bucket, Key=key)
+            except self.s3.exceptions.NoSuchKey:
+                holders, condition = [], {"IfNoneMatch": "*"}
+            else:
+                holders, condition = json.loads(response["Body"].read()), {"IfMatch": response["ETag"]}
+            changed = change(holders)
+            if changed is None:
+                return holders
+            try:
+                self.s3.put_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    Body=json.dumps(changed).encode(),
+                    ContentType="application/json",
+                    **condition,
+                )
+            except ClientError as e:
+                if e.response["Error"]["Code"] in CONFLICT_CODES:
+                    continue
+                raise
+            return changed
+        raise BackendError(f"Couldn't update {pool}.{task}'s slots: they kept changing while being updated.")
 
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
         self.s3.put_object(

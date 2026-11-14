@@ -70,14 +70,20 @@ def _check_timeout(timeout):
     return timeout
 
 
-OVERLAP = ("skip", "queue", "allow")
-"""What a task's scheduled run does when it comes due before the task's previous run has finished. See `Pool.task()`."""
+CAPACITY_POLICIES = ("skip", "queue")
+"""What a scheduled run does when it comes due while its task is at `max_active`. See `Pool.task()`."""
 
 
-def _check_overlap(overlap):
-    if overlap not in OVERLAP:
-        raise ValueError(f"overlap must be one of {', '.join(map(repr, OVERLAP))}, got {overlap!r}.")
-    return overlap
+def _check_capacity_policy(policy):
+    if policy not in CAPACITY_POLICIES:
+        raise ValueError(f"capacity_policy must be one of {', '.join(map(repr, CAPACITY_POLICIES))}, got {policy!r}.")
+    return policy
+
+
+def _check_max_active(max_active):
+    if max_active is not None and (isinstance(max_active, bool) or not isinstance(max_active, int) or max_active < 1):
+        raise ValueError(f"max_active must be a whole number, 1 or more, or None for no limit, got {max_active!r}.")
+    return max_active
 
 
 MAX_RETRY_DELAY = timedelta(minutes=15)
@@ -128,7 +134,8 @@ class Task:
         failure_handler: FailureHandler | None = None,
         retries: Retries = Retries(),
         timeout: timedelta | None = DEFAULT_TIMEOUT,
-        overlap: str = "skip",
+        max_active: int | None = None,
+        capacity_policy: str = "skip",
     ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
@@ -144,8 +151,10 @@ class Task:
         self.retries = retries
         # How long a run may take before it's stopped and failed; None for no limit
         self.timeout = timeout
-        # What a scheduled run does while an earlier run hasn't finished: "skip", "queue" or "allow"
-        self.overlap = overlap
+        # How many of its runs may run at once; None for no limit
+        self.max_active = max_active
+        # What a scheduled run does when the task is at max_active: "skip" or "queue"
+        self.capacity_policy = capacity_policy
 
     @property
     def qualified_name(self) -> str:
@@ -179,8 +188,6 @@ class Pool:
       see `Pool.task()`. A task's own settings replace them.
     - timeout: how long its tasks' runs may take, unless a task sets its own; see
       `Pool.task()`. 12 hours by default; None for no limit.
-    - overlap: what its tasks' scheduled runs do when they come due before the
-      previous run has finished, unless a task sets its own; see `Pool.task()`. "skip" by default.
 
     Failure handlers run on a worker in the pool, after the run is recorded as
     failed, with the project's environment variables set, so they can read
@@ -208,7 +215,6 @@ class Pool:
         retry_delay: timedelta = timedelta(minutes=1),
         retry_backoff: float = 1.0,
         timeout: timedelta | None = DEFAULT_TIMEOUT,
-        overlap: str = "skip",
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -226,7 +232,6 @@ class Pool:
         self.failure_handler = _check_failure_handler(failure_handler)
         self.retries = Retries(retries, retry_delay, retry_backoff)
         self.timeout = _check_timeout(timeout)
-        self.overlap = _check_overlap(overlap)
         self.tasks = []
         POOLS.append(self)
 
@@ -240,7 +245,8 @@ class Pool:
         retry_delay: timedelta | None = None,
         retry_backoff: float | None = None,
         timeout=...,
-        overlap: str | None = None,
+        max_active=...,
+        capacity_policy: str | None = None,
     ):
         """A decorator to define a task.
 
@@ -258,13 +264,14 @@ class Pool:
         - timeout: how long a run may take, as a timedelta. A run still going after
           that is stopped, and fails with "Timed out after ..."; it counts as a failed
           attempt for retries. The pool's (12 hours by default) if not given; None for no limit
-        - overlap: what a scheduled run does when it comes due while an earlier run of
-          this task, however it was queued, is still queued, running, or waiting to be retried:
-          - "skip": it isn't queued (the pool's default, "skip", by default)
-          - "queue": it's queued, and waits for the earlier runs to finish before it starts
-          - "allow": it's queued, and runs alongside them if a worker is free
-          Only scheduled runs (and their retries) are skipped or held: runs queued by hand,
-          by `enqueue()` or by `run_after` always start as soon as a worker is free.
+        - max_active: how many runs of this task may run at once, however they were
+          queued; more wait in the queue until one finishes. 1 by default for tasks with a
+          `schedule` or `run_after`, and None (no limit, beyond the pool's workers) for the rest
+        - capacity_policy: what a scheduled run does when it comes due while the task already
+          has `max_active` runs queued, running or waiting to be retried:
+          - "skip" (the default): it isn't queued, and the next time it's due is tried instead
+          - "queue": it's queued, and waits its turn
+          Runs queued by hand, by `enqueue()` or by `run_after` always wait their turn.
         """
         # Checked at definition, so mistakes fail at import rather than in the scheduler
         parsed = make_schedule(schedule, tz)
@@ -272,9 +279,15 @@ class Pool:
         overrides = {"retries": retries, "delay": retry_delay, "backoff": retry_backoff}
         retry_settings = replace(self.retries, **{k: v for k, v in overrides.items() if v is not None})
         timeout = self.timeout if timeout is ... else _check_timeout(timeout)
-        if overlap is not None and parsed is None:
-            raise ValueError("overlap only applies to scheduled runs, so it needs a schedule.")
-        overlap = self.overlap if overlap is None else _check_overlap(overlap)
+        if max_active is ...:
+            max_active = 1 if parsed is not None or run_after is not None else None
+        _check_max_active(max_active)
+        if capacity_policy is not None:
+            if parsed is None:
+                raise ValueError("capacity_policy only applies to scheduled runs, so it needs a schedule.")
+            if max_active is None:
+                raise ValueError("capacity_policy only applies with a max_active limit; this task has none.")
+        capacity_policy = _check_capacity_policy(capacity_policy or "skip")
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -304,7 +317,8 @@ class Pool:
                     failure_handler=failure_handler or self.failure_handler,
                     retries=retry_settings,
                     timeout=timeout,
-                    overlap=overlap,
+                    max_active=max_active,
+                    capacity_policy=capacity_policy,
                 )
             )
             return func

@@ -70,7 +70,7 @@ class TaskRun:
     # Whether what follows the run's end has happened: queueing its run_after
     # tasks, or its retry or failure handler. See Worker.settle
     settled: bool = False
-    # Queued by its task's schedule (or a retry of a run that was), so its task's `overlap` applies
+    # Queued by its task's schedule (or a retry of a run that was)
     scheduled: bool = False
 
     @property
@@ -126,11 +126,6 @@ class TaskRun:
     def cancelled(self) -> TaskRun:
         # Nothing follows a cancelled run, so it's settled already
         return replace(self, status=Status.CANCELLED, finished_at=utcnow(), settled=True)
-
-    @property
-    def order(self) -> str:
-        """Where this run comes among its task's runs: its first attempt's id, so a retry keeps its run's place."""
-        return self.first_attempt or self.run_id
 
     def priced(self, hourly: float) -> TaskRun:
         """This finished run, with its cost at `hourly` USD per hour of run time."""

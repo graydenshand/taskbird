@@ -10,7 +10,7 @@ from taskbird._backend.abc import Backend, EnvStore, Message
 from taskbird._context import RunContext, running
 from taskbird._logs import RunLog, capture
 from taskbird._runs import Heartbeat, utcnow
-from taskbird._scheduler import downstream, enqueue, put_queued, unfinished_runs
+from taskbird._scheduler import downstream, enqueue, free_slot, put_queued, take_slot
 from taskbird._watchdog import timed_out_error
 
 
@@ -28,9 +28,9 @@ class Worker:
     whatever started it starts another (ECS, or `taskbird start`). Without
     `exit_on_stop`, as in tests, the task carries on and its result is discarded.
 
-    A scheduled run of an `overlap="queue"` task waits for its task's earlier
-    runs to finish: until they have, it goes back on the queue for
-    `backend.hold_interval` seconds each time it's claimed.
+    A run of a task with `max_active` takes one of its slots before it starts.
+    While they're all taken, it goes back on the queue for `backend.hold_interval`
+    seconds each time it's claimed.
     """
 
     def __init__(
@@ -58,41 +58,30 @@ class Worker:
             run = self.run_store.get(message.run.run_id)
             if run is None:
                 print(f"No record of run {message.run.run_id}; skipping it", file=sys.stderr)
-            elif run.status is Status.QUEUED and self.hold(run):
-                pass
+            elif run.status is Status.QUEUED:
+                limit = self._max_active(run)
+                if limit is not None and not take_slot(self.run_store, run, limit):
+                    # Raises if it can't be put back, leaving the message for the watchdog to recover
+                    self.queue.put(run, timedelta(seconds=self.backend.hold_interval))
+                    print(f"Run {run.run_id} of {run.pool}.{run.task} is waiting: it's at max_active={limit}")
+                else:
+                    try:
+                        run = self.execute(message, run)
+                    finally:
+                        # A worker that exits mid-run leaves its slot, freed once the run is marked ended
+                        if limit is not None:
+                            free_slot(self.run_store, run)
+                    self.settle(run)
             else:
-                if run.status is Status.QUEUED:
-                    run = self.execute(message, run)
-                # Anything else is a settle message, a duplicate delivery, or a cancelled run
+                # A settle message, a duplicate delivery, or a cancelled run
                 self.settle(run)
             self._ack(message)
 
-    def hold(self, run: TaskRun) -> bool:
-        """Put a queued run back on the queue for a while if it has to wait for its task's earlier runs.
-
-        Only scheduled runs of `overlap="queue"` tasks wait. A run waits for the
-        unfinished runs of its task that were queued before it (its first attempt
-        was, for a retry), however they were queued, so two runs never wait for each other.
-        """
-        if not run.scheduled:
-            return False
+    def _max_active(self, run: TaskRun) -> int | None:
         try:
-            if self.pool.get_task(run.task).overlap != "queue":
-                return False
+            return self.pool.get_task(run.task).max_active
         except KeyError:
-            return False  # fails as soon as it starts anyway
-        ahead = next((r for r in unfinished_runs(self.run_store, run.pool, run.task) if r.order < run.order), None)
-        if ahead is None:
-            return False
-        try:
-            self.queue.put(run, timedelta(seconds=self.backend.hold_interval))
-        except Exception:  # noqa: BLE001
-            # Better to run it alongside than lose it
-            print(f"Couldn't put {run.run_id} back on the queue to wait; running it now:", file=sys.stderr)
-            traceback.print_exc()
-            return False
-        print(f"Run {run.run_id} of {run.pool}.{run.task} is waiting for {ahead.run_id} to finish")
-        return True
+            return None  # fails as soon as it starts anyway
 
     def _ack(self, message: Message):
         try:
@@ -237,8 +226,8 @@ class Worker:
             self.run_store.update(run.run_id, lambda r: None if r.settled else replace(r, settled=True))
         elif run.status is Status.FAILED:
             # Settled, the run leaves the open runs index a moment before its retry joins it,
-            # so a scheduler tick in between can queue a run that overlaps the retry. Rare
-            # enough to accept, where queueing the retry first could leave it orphaned
+            # so a scheduler tick in between can queue a run capacity_policy="skip" would have
+            # skipped. It still waits for a slot, so it never runs past max_active
             run, claimed = self.run_store.update(
                 run.run_id,
                 lambda r: replace(r, settled=True) if r.status is Status.FAILED and not r.settled else None,

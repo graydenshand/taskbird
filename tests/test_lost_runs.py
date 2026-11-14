@@ -332,7 +332,9 @@ class FakeS3:
     def __init__(self):
         self.objects: dict[str, tuple[bytes, str]] = {}
         self.versions = 0
+        # Called once, just before the next put of a key starting with hook_prefix, e.g. to make it conflict
         self.before_put = None
+        self.hook_prefix = "runs/"
 
     def get_object(self, Bucket, Key):
         if Key not in self.objects:
@@ -340,11 +342,13 @@ class FakeS3:
         body, etag = self.objects[Key]
         return {"Body": io.BytesIO(body), "ETag": etag}
 
-    def put_object(self, Bucket, Key, Body, ContentType=None, IfMatch=None):
-        if self.before_put is not None and Key.startswith("runs/"):
+    def put_object(self, Bucket, Key, Body, ContentType=None, IfMatch=None, IfNoneMatch=None):
+        if self.before_put is not None and Key.startswith(self.hook_prefix):
             hook, self.before_put = self.before_put, None
             hook()
         if IfMatch is not None and self.objects.get(Key, (None, None))[1] != IfMatch:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        if IfNoneMatch == "*" and Key in self.objects:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.versions += 1
         self.objects[Key] = (Body, f'"{self.versions}"')

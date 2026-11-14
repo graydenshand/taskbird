@@ -135,6 +135,15 @@ class RunStore(ABC):
         """Remove a run from its task's open runs index, if it's there."""
 
     @abstractmethod
+    def update_slots(self, pool: str, task: str, change: Callable[[list[str]], list[str] | None]) -> list[str]:
+        """Change the ids of the runs holding a task's `max_active` slots atomically, like `update`.
+
+        `change` is given the stored ids (empty if there's no record yet) and
+        returns their replacement, or None to leave them; it's called again if
+        another writer got there first. Returns the ids as they now are.
+        """
+
+    @abstractmethod
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
         """Create or overwrite a running run's heartbeat."""
 
@@ -236,8 +245,7 @@ class Backend(ABC):
     heartbeat_interval: float = 20.0
     # How often a running task's log is saved, in seconds. Output since the last save is lost if its worker dies
     log_interval: float = 5.0
-    # How long a scheduled run of an overlap="queue" task waits before a worker checks again
-    # whether the runs ahead of it have finished, in seconds
+    # How long a run of a task at its max_active waits on the queue before a worker tries it again, in seconds
     hold_interval: float = 20.0
 
     @abstractmethod
