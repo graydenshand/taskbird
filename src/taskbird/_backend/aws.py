@@ -5,7 +5,7 @@
   heartbeats of running runs (heartbeats/<run_id>.json), an index of each
   task's unfinished runs (open/<pool>/<task>/<run_id>), the runs holding each
   task's max_active slots (slots/<pool>/<task>.json) and scheduler state.
-  The target's `retention` and `attachment_retention` settings become
+  The target's `retention_days` and `attachment_retention_days` settings become
   lifecycle rules that expire runs/, logs/ and attachments/; nothing else expires
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
@@ -122,7 +122,8 @@ OPEN_PREFIX = "open/"
 # Each task's max_active slots: a JSON list of the run ids holding them, at slots/<pool>/<task>.json
 SLOTS_PREFIX = "slots/"
 LAST_TICK_KEY = "scheduler/last_tick"
-# What `retention` expires (`attachment_retention` expires ATTACHMENTS_PREFIX). Nothing the scheduler needs is under them
+# What `retention_days` expires (`attachment_retention_days` expires ATTACHMENTS_PREFIX).
+# Nothing the scheduler needs is under them
 RETENTION_PREFIXES = (RUNS_PREFIX, LOGS_PREFIX)
 # Parts of uploads a worker didn't finish (attachments are uploaded in parts) are billed until they're removed
 INCOMPLETE_UPLOAD_DAYS = 7
@@ -740,34 +741,32 @@ SETTINGS = {
     "policies": list,
     "statements": list,
     "pools": dict,
-    "retention": str,
-    "attachment_retention": str,
+    "retention_days": int,
+    "attachment_retention_days": int,
 }
-
-RETENTION = re.compile(r"([1-9][0-9]*)d")
 
 
 def _days(target: Target, key: str) -> int | None:
     value = target.settings.get(key)
     if value is None:
         return None
-    match = RETENTION.fullmatch(value)
-    if match is None:
-        raise DeployError(f'`{key}` for target {target.name!r} must be a number of days, e.g. "90d", got {value!r}.')
-    return int(match[1])
+    # bool is an int too
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise DeployError(f"`{key}` for target {target.name!r} must be a whole number of days, at least 1.")
+    return value
 
 
 def retention_days(target: Target) -> tuple[int | None, int | None]:
     """How many days run records and logs are kept, then attachments; None to keep them forever.
 
-    Attachments are kept as long as their runs unless `attachment_retention` says otherwise.
+    Attachments are kept as long as their runs unless `attachment_retention_days` says otherwise.
     """
-    runs, attachments = _days(target, "retention"), _days(target, "attachment_retention")
+    runs, attachments = _days(target, "retention_days"), _days(target, "attachment_retention_days")
     if attachments is None:
         return runs, runs
     if runs is not None and attachments > runs:
         raise DeployError(
-            f"`attachment_retention` for target {target.name!r} can't be longer than `retention`:"
+            f"`attachment_retention_days` for target {target.name!r} can't be more than `retention_days`:"
             " attachments can't be found once their run is gone."
         )
     return runs, attachments
@@ -782,7 +781,8 @@ def check_settings(target: Target):
     for key, kind in SETTINGS.items():
         if key in target.settings and not isinstance(target.settings[key], kind):
             hint = " (quote it: account IDs can start with 0)" if key == "account" else ""
-            raise DeployError(f"`{key}` for target {target.name!r} must be a {kind.__name__}{hint}.")
+            article = "an" if kind.__name__[0] in "aeiou" else "a"
+            raise DeployError(f"`{key}` for target {target.name!r} must be {article} {kind.__name__}{hint}.")
     retention_days(target)
 
 

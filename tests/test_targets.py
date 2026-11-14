@@ -96,10 +96,10 @@ def test_stack_names():
         ({"subnet": ["subnet-0"]}, "Unknown settings for target 'prod': subnet"),
         ({"account": 111122223333}, "must be a str .quote it"),
         ({"schedules": "no"}, "`schedules` for target 'prod' must be a bool"),
-        ({"retention": 90}, "`retention` for target 'prod' must be a str"),
-        ({"retention": "3 months"}, "`retention` for target 'prod' must be a number of days"),
-        ({"attachment_retention": "0d"}, "`attachment_retention` for target 'prod' must be a number of days"),
-        ({"retention": "30d", "attachment_retention": "90d"}, "can't be longer than `retention`"),
+        ({"retention_days": "90d"}, "`retention_days` for target 'prod' must be an int"),
+        ({"retention_days": True}, "`retention_days` for target 'prod' must be a whole number of days"),
+        ({"attachment_retention_days": 0}, "`attachment_retention_days` for target 'prod' must be a whole number"),
+        ({"retention_days": 30, "attachment_retention_days": 90}, "can't be more than `retention_days`"),
     ],
 )
 def test_bad_aws_settings(settings, error):

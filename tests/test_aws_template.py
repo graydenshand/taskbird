@@ -168,7 +168,7 @@ def test_history_is_kept_forever_by_default(pools):
 
 def test_retention_expires_runs_logs_and_attachments(pools):
     taskbird.Pool("etl")
-    assert lifecycle(build_with_retention(pools, {"retention": "90d"})) == {
+    assert lifecycle(build_with_retention(pools, {"retention_days": 90})) == {
         "runs/": 90,
         "logs/": 90,
         "attachments/": 90,
@@ -177,13 +177,13 @@ def test_retention_expires_runs_logs_and_attachments(pools):
 
 def test_attachments_can_expire_sooner(pools):
     taskbird.Pool("etl")
-    assert lifecycle(build_with_retention(pools, {"retention": "90d", "attachment_retention": "30d"})) == {
+    assert lifecycle(build_with_retention(pools, {"retention_days": 90, "attachment_retention_days": 30})) == {
         "runs/": 90,
         "logs/": 90,
         "attachments/": 30,
     }
     # Or alone, keeping runs forever
-    assert lifecycle(build_with_retention(pools, {"attachment_retention": "30d"})) == {"attachments/": 30}
+    assert lifecycle(build_with_retention(pools, {"attachment_retention_days": 30})) == {"attachments/": 30}
 
 
 def test_retention_never_touches_scheduler_state():

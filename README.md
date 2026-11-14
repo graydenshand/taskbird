@@ -645,18 +645,18 @@ for every AWS target or for one:
 
 ```toml
 [tool.taskbird.aws]
-retention = "90d"               # run records and their logs
+retention_days = 90                # run records and their logs
 
 [tool.taskbird.targets.prod]
 backend = "aws"
-attachment_retention = "30d"    # optional: attachments, if they should go sooner; defaults to `retention`
+attachment_retention_days = 30     # optional: attachments, if they should go sooner; defaults to `retention_days`
 ```
 
 `deploy` turns these into lifecycle rules on the deployment's bucket, and S3 deletes what they expire, at no charge,
 usually within a day of it expiring. A run's age counts from when its record last changed, usually when it finished.
-Removing a setting and deploying again keeps that history forever again, from then on. `attachment_retention` can't be
-longer than `retention`, since an attachment can't be found once its run is gone; it can be set on its own, to expire
-attachments (usually the bulk of the storage) and keep runs forever.
+Removing a setting and deploying again keeps that history forever again, from then on. `attachment_retention_days`
+can't be more than `retention_days`, since an attachment can't be found once its run is gone. It can be set on its
+own, to expire attachments (usually the bulk of the storage) and keep runs forever.
 
 Retention only deletes run records, logs and attachments. It doesn't touch the scheduler's own state, environment
 variables or images (ECR keeps the last 10). Other things expire on their own schedule, whatever the setting:
