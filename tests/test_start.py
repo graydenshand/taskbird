@@ -183,6 +183,7 @@ def test_start_skips_scheduled_runs_while_one_is_going(tmp_path):
         [sys.executable, "-m", "taskbird", "start", "--with-scheduler"],
         cwd=tmp_path,
         env=env,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
@@ -190,15 +191,13 @@ def test_start_skips_scheduled_runs_while_one_is_going(tmp_path):
         wait_for(lambda: sum(run.status is Status.SUCCEEDED for run in runs()) >= 2)
     finally:
         start.send_signal(signal.SIGINT)
-        _, stderr = start.communicate(timeout=15)
+        stdout, stderr = start.communicate(timeout=15)
     assert start.returncode == 0, stderr
 
-    found = runs()
-    ran = [run for run in found if run.status is not Status.SKIPPED]
-    skipped = [run for run in found if run.status is Status.SKIPPED]
-    # About two of every three seconds are skipped, each for the run still going
-    assert len(skipped) >= 2
-    assert {run.blocked_by for run in skipped} <= {run.run_id for run in ran}
+    ran = runs()
+    # A run was due every second, and each takes 2.5: the times in between were skipped, and left no record
+    assert len(ran) < (ran[-1].scheduled_for - ran[0].scheduled_for).total_seconds()
+    assert "Skipped etl.slow" in stdout + stderr
     # One at a time: each run started after the one before it finished
     finished = sorted((run for run in ran if run.finished_at), key=lambda run: run.started_at)
     assert all(a.finished_at <= b.started_at for a, b in pairwise(finished))

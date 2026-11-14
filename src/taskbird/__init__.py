@@ -260,7 +260,7 @@ class Pool:
           attempt for retries. The pool's (12 hours by default) if not given; None for no limit
         - overlap: what a scheduled run does when it comes due while an earlier run of
           this task, however it was queued, is still queued, running, or waiting to be retried:
-          - "skip": it isn't queued, and is recorded as skipped (the pool's default, "skip", by default)
+          - "skip": it isn't queued (the pool's default, "skip", by default)
           - "queue": it's queued, and waits for the earlier runs to finish before it starts
           - "allow": it's queued, and runs alongside them if a worker is free
           Only scheduled runs (and their retries) are skipped or held: runs queued by hand,

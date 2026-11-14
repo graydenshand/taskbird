@@ -69,7 +69,7 @@ If the scheduler misses several times, for example while it isn't running, only 
 
 By default, a scheduled run that comes due while the task's previous run is still
 queued, running, or waiting to be [retried](#retries) is skipped: it isn't queued,
-and it shows in the run history as `skipped`, with the run it was skipped for. So an
+and nothing is added to the run history (the scheduler's output says it skipped it). So an
 hourly task that takes 90 minutes runs every other hour, never twice at once, and a
 backlog doesn't build up while a pool is busy or scaling up from zero.
 

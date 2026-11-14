@@ -55,7 +55,7 @@ from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
 from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
-from taskbird._runs import Heartbeat, Status, run_id_floor, utcnow
+from taskbird._runs import Heartbeat, run_id_floor, utcnow
 from taskbird._scheduler import Scheduler
 from taskbird._source import source_fingerprint
 from taskbird._watchdog import Watchdog
@@ -675,17 +675,13 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
         if last_tick is None:
             return {"queued": []}
         runs = Scheduler(backend, pools, last_tick).tick(now)
-        queued = [run for run in runs if run.status is Status.QUEUED]
-        for run in queued:
+        for run in runs:
             print(f"Queued {run.pool}/{run.task} as {run.run_id}")
         for pool in pools:
-            count = sum(run.pool == pool.pool_name for run in queued)
-            if count:
-                backend.wake(pool, count)
-        return {
-            "queued": [run.run_id for run in queued],
-            "skipped": [run.run_id for run in runs if run.status is Status.SKIPPED],
-        }
+            queued = sum(run.pool == pool.pool_name for run in runs)
+            if queued:
+                backend.wake(pool, queued)
+        return {"queued": [run.run_id for run in runs]}
 
     serve_lambda(handler)
 

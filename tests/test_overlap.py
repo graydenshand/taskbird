@@ -19,7 +19,7 @@ HOUR = timedelta(hours=1)
 
 @pytest.fixture
 def ticks(pools, backend):
-    """Tick the scheduler n hours on from T0, returning the runs it recorded for each tick."""
+    """Tick the scheduler an hour on from the last tick (from T0), returning the runs it queued."""
     scheduler = Scheduler(backend, pools, last_tick=T0)
     hours = iter(range(1, 1000))
 
@@ -40,7 +40,7 @@ def finish(backend, run: TaskRun) -> TaskRun:
     return backend.run_store.update(run.run_id, lambda r: replace(r.succeeded(), settled=True))[0]
 
 
-def test_skip_is_the_default_and_records_skipped_runs(pools, backend, ticks, drain, all_runs):
+def test_skip_is_the_default_and_records_nothing(pools, backend, ticks, drain, all_runs, capsys):
     pool = taskbird.Pool("etl")
 
     @pool.task(schedule=HOUR)
@@ -51,18 +51,15 @@ def test_skip_is_the_default_and_records_skipped_runs(pools, backend, ticks, dra
     assert first.status is Status.QUEUED and first.scheduled
     start(backend, first)
 
-    [skipped] = ticks()
-    assert skipped.status is Status.SKIPPED
-    assert skipped.blocked_by == first.run_id
-    assert skipped.scheduled_for == T0 + 2 * HOUR
-    assert backend.run_store.get(skipped.run_id) == skipped
-    assert skipped.over
+    assert ticks() == []
+    assert f"Skipped etl.sync for {T0 + 2 * HOUR}: {first.run_id} hasn't finished" in capsys.readouterr().out
 
     finish(backend, first)
     [third] = ticks()
-    assert third.status is Status.QUEUED
+    assert third.scheduled_for == T0 + 3 * HOUR
     drain()
-    assert [run.status for run in all_runs()] == [Status.SUCCEEDED, Status.SKIPPED, Status.SUCCEEDED]
+    # The skipped time left no record
+    assert [run.run_id for run in all_runs()] == [first.run_id, third.run_id]
 
 
 def test_skip_while_queued_doesnt_pile_up(pools, backend, ticks):
@@ -72,10 +69,8 @@ def test_skip_while_queued_doesnt_pile_up(pools, backend, ticks):
     @pool.task(schedule=HOUR)
     def sync(): ...
 
-    [first] = ticks()
-    later = [run for _ in range(3) for run in ticks()]
-    assert [run.status for run in later] == [Status.SKIPPED] * 3
-    assert {run.blocked_by for run in later} == {first.run_id}
+    ticks()
+    assert [run for _ in range(3) for run in ticks()] == []
     assert backend.queue("etl").counts() == (1, 0)
 
 
@@ -92,9 +87,7 @@ def test_skip_counts_a_pending_retry(pools, backend, ticks):
     [retry] = unfinished_runs(backend.run_store, "etl", "sync")
     assert retry.retry_of == first.run_id and retry.scheduled
 
-    [skipped] = ticks()
-    assert skipped.status is Status.SKIPPED
-    assert skipped.blocked_by == retry.run_id
+    assert ticks() == []
 
 
 def test_skip_counts_a_failed_run_not_yet_settled(pools, backend, ticks):
@@ -108,8 +101,7 @@ def test_skip_counts_a_failed_run_not_yet_settled(pools, backend, ticks):
     start(backend, first)
     backend.run_store.update(first.run_id, lambda r: r.failed("lost"))
 
-    [skipped] = ticks()
-    assert skipped.status is Status.SKIPPED
+    assert ticks() == []
 
 
 def test_skip_counts_runs_queued_by_hand(pools, backend, ticks):
@@ -120,8 +112,7 @@ def test_skip_counts_runs_queued_by_hand(pools, backend, ticks):
 
     manual = enqueue(backend, pool, "sync")
     assert not manual.scheduled
-    [skipped] = ticks()
-    assert skipped.blocked_by == manual.run_id
+    assert ticks() == []
 
 
 def test_runs_queued_by_hand_are_never_skipped_or_held(pools, backend, ticks):
@@ -300,13 +291,10 @@ def test_s3_open_runs_index():
     assert store.open_ids("etl", "sync") == [second.run_id]
     store.update(second.run_id, lambda r: r.cancelled())
     assert store.open_ids("etl", "sync") == []
-    # A skipped run is over from the start, so never indexed
-    store.put(TaskRun.new("etl", "sync", utcnow()).skipped("x"))
-    assert store.open_ids("etl", "sync") == []
 
 
 def test_records_from_before_overlap_load():
     run = TaskRun.new("etl", "sync", utcnow())
-    data = run.to_json().replace(', "scheduled": false, "blocked_by": null', "")
-    assert "blocked_by" not in data
+    data = run.to_json().replace(', "scheduled": false', "")
+    assert '"scheduled"' not in data
     assert TaskRun.from_json(data) == run

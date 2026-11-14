@@ -129,8 +129,8 @@ class Scheduler:
     def tick(self, now: datetime | None = None) -> list[TaskRun]:
         """Enqueue every run that came due since the previous tick.
 
-        Returns the runs it recorded: queued, or skipped because their task's
-        previous run hadn't finished (`overlap="skip"`).
+        Returns the runs it queued. A run whose task has `overlap="skip"` and an
+        unfinished run isn't queued or recorded; the scheduler only prints that it skipped it.
         """
         now = now or utcnow()
         store = self.backend.run_store
@@ -141,13 +141,11 @@ class Scheduler:
                 scheduled_for = due_at(task, self.last_tick, now)
                 if scheduled_for is None:
                     continue
-                run = TaskRun.new(pool.pool_name, task.name, scheduled_for, scheduled=True)
                 if task.overlap == "skip" and (unfinished := unfinished_runs(store, pool.pool_name, task.name, now)):
-                    run = run.skipped(blocked_by=unfinished[0].run_id)
-                    store.put(run)
                     print(f"Skipped {task.qualified_name} for {scheduled_for}: {unfinished[0].run_id} hasn't finished")
-                else:
-                    put_queued(store, queue, run)
+                    continue
+                run = TaskRun.new(pool.pool_name, task.name, scheduled_for, scheduled=True)
+                put_queued(store, queue, run)
                 runs.append(run)
         self.last_tick = now
         return runs

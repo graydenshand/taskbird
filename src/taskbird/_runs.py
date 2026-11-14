@@ -17,11 +17,9 @@ class Status(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
-    # A scheduled run that never ran, because an earlier run of its task hadn't finished (overlap="skip")
-    SKIPPED = "skipped"
 
 
-TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.SKIPPED})
+TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED, Status.CANCELLED})
 """Statuses a run never leaves, so their records can be cached."""
 
 
@@ -74,8 +72,6 @@ class TaskRun:
     settled: bool = False
     # Queued by its task's schedule (or a retry of a run that was), so its task's `overlap` applies
     scheduled: bool = False
-    # For a skipped run: the unfinished run of its task that it would have overlapped
-    blocked_by: str | None = None
 
     @property
     def over(self) -> bool:
@@ -130,10 +126,6 @@ class TaskRun:
     def cancelled(self) -> TaskRun:
         # Nothing follows a cancelled run, so it's settled already
         return replace(self, status=Status.CANCELLED, finished_at=utcnow(), settled=True)
-
-    def skipped(self, blocked_by: str) -> TaskRun:
-        """This new run, recorded as skipped instead of queued, because run `blocked_by` hadn't finished."""
-        return replace(self, status=Status.SKIPPED, finished_at=self.queued_at, settled=True, blocked_by=blocked_by)
 
     @property
     def order(self) -> str:
