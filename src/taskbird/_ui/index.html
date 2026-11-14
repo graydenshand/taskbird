@@ -55,6 +55,7 @@
   .dot.succeeded { background: var(--ok); } .dot.failed { background: var(--fail); }
   .dot.running { background: var(--run); animation: pulse 1.2s infinite; } .dot.queued { background: var(--queued); }
   .dot.cancelled { background: none; border: 1.5px solid var(--queued); }
+  .dot.skipped { background: none; border: 1.5px dashed var(--queued); }
   @keyframes pulse { 50% { opacity: .35; } }
   .stats { display: flex; gap: 10px; margin-bottom: 16px; }
   .stat { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; cursor: pointer; }
@@ -152,7 +153,7 @@
 </main>
 <script>
 const POLL_MS = 5000;
-const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
+const TERMINAL = new Set(["succeeded", "failed", "cancelled", "skipped"]);
 // logs: run id -> { text, final }; text is null when nothing was saved
 // files: run id -> { attachments, final }
 // pool / task: the sidebar filter, a pool name or a "pool.task" key (at most one is set)
@@ -281,6 +282,8 @@ const deletedTag = (title) => el("span", { class: "tag", title }, "deleted");
 function renderPools() {
   const latest = {};
   for (const run of state.runs) {  // newest first, so the first seen is the latest
+    // A skipped run means the one before is still going, which is what's worth showing
+    if (run.status === "skipped") continue;
     const key = taskKey(run.pool, run.task);
     latest[key] ??= run;
   }
@@ -462,6 +465,7 @@ function renderStats() {
   ];
   // Rare, so only shown when there are some
   if (count("cancelled") || state.status === "cancelled") stats.push(["cancelled", "Cancelled", count("cancelled")]);
+  if (count("skipped") || state.status === "skipped") stats.push(["skipped", "Skipped", count("skipped")]);
   // Only runs on a priced worker (deployed ones) have a cost. Every attempt cost something
   const priced = shown.flatMap((row) => row.attempts).filter((r) => r.cost !== null && r.cost !== undefined);
   const cost = priced.length ? el("div", {
@@ -526,7 +530,8 @@ function detailRow(row, retriesById) {
       run.cost !== null && run.cost !== undefined ? [el("dt", {}, "Est. cost"), el("dd", {}, fmtCost(run.cost))] : null,
       links && ((run.attempt ?? 1) > 1 || retriedAs) ? [el("dt", {}, "Attempt"), el("dd", {}, run.attempt ?? 1)] : null,
       links && run.retry_of ? [el("dt", {}, "Retry of"), el("dd", {}, runLink(run.retry_of))] : null,
-      retriedAs ? [el("dt", {}, "Retried as"), el("dd", {}, runLink(retriedAs.run_id))] : null),
+      retriedAs ? [el("dt", {}, "Retried as"), el("dd", {}, runLink(retriedAs.run_id))] : null,
+      run.blocked_by ? [el("dt", {}, "Skipped for"), el("dd", { title: "This scheduled run wasn't queued, because this earlier run of its task hadn't finished" }, runLink(run.blocked_by))] : null),
     hasInputs ? [el("div", { class: "log-label" }, "Inputs"), el("pre", { class: "log" }, JSON.stringify(run.inputs, null, 2))] : null,
     task || !TERMINAL.has(run.status) ? el("div", { class: "detail-actions" },
       task ? el("button", {
@@ -558,13 +563,14 @@ function filesBlock(run) {
 }
 
 async function loadFiles(run) {
-  if (run.status === "queued" || state.files.get(run.run_id)?.final) return;
+  if (run.status === "queued" || run.status === "skipped" || state.files.get(run.run_id)?.final) return;
   const final = TERMINAL.has(run.status);  // nothing is attached after a run finishes
   const { attachments } = await api(withEnv(`/api/runs/${run.run_id}/attachments`));
   state.files.set(run.run_id, { attachments, final });
 }
 
 function logBlock(run) {
+  if (run.status === "skipped") return el("div", { class: "log-label" }, "Not run: an earlier run of this task hadn't finished.");
   const log = state.logs.get(run.run_id);
   if (!log) return el("div", { class: "log-label" }, "Loading output…");
   if (log.text === null) {
@@ -584,7 +590,7 @@ function logBlock(run) {
 
 async function loadLog(run) {
   const cached = state.logs.get(run.run_id);
-  if (cached?.final) return;
+  if (cached?.final || run.status === "skipped") return;
   const final = TERMINAL.has(run.status);  // status read before the log, so a final log is complete
   let text = null;
   const response = await fetch(withEnv(`/api/runs/${run.run_id}/log`));

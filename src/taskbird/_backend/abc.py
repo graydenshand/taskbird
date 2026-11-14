@@ -94,11 +94,17 @@ class Queue(ABC):
 
 
 class RunStore(ABC):
-    """Run history. The stored record is the source of truth for a run's state."""
+    """Run history. The stored record is the source of truth for a run's state.
+
+    Stores also keep an index of each task's open runs (those that aren't
+    `over`), so the scheduler can tell whether a task has a run in progress
+    without reading its history: `put` adds an unfinished run to it, before
+    writing its record, and `update` removes a run once it's over.
+    """
 
     @abstractmethod
     def put(self, run: TaskRun) -> None:
-        """Create or overwrite a run record."""
+        """Create or overwrite a run record, adding it to the open runs index if it isn't over."""
 
     @abstractmethod
     def get(self, run_id: str) -> TaskRun | None:
@@ -111,8 +117,22 @@ class RunStore(ABC):
 
         `change` is called again with the newer record if another writer got
         there first. Returns the record as it now is (None if there isn't one),
-        and whether `change` replaced it.
+        and whether `change` replaced it. A run the change leaves over is removed
+        from the open runs index.
         """
+
+    @abstractmethod
+    def open_ids(self, pool: str, task: str) -> list[str]:
+        """Ids in a task's open runs index, oldest first.
+
+        It can still list runs that are over, or whose record doesn't exist
+        (a writer stopped between the two writes), so check their records:
+        see `_scheduler.unfinished_runs`.
+        """
+
+    @abstractmethod
+    def close(self, pool: str, task: str, run_id: str) -> None:
+        """Remove a run from its task's open runs index, if it's there."""
 
     @abstractmethod
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
@@ -216,6 +236,9 @@ class Backend(ABC):
     heartbeat_interval: float = 20.0
     # How often a running task's log is saved, in seconds. Output since the last save is lost if its worker dies
     log_interval: float = 5.0
+    # How long a scheduled run of an overlap="queue" task waits before a worker checks again
+    # whether the runs ahead of it have finished, in seconds
+    hold_interval: float = 20.0
 
     @abstractmethod
     def queue(self, pool_name: str) -> Queue:

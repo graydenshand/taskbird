@@ -5,6 +5,8 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import timedelta
+from itertools import pairwise
 
 import pytest
 
@@ -17,6 +19,8 @@ APP = """
 import os
 import signal
 import time
+from itertools import pairwise
+from datetime import timedelta
 from datetime import timedelta
 
 import taskbird
@@ -145,3 +149,56 @@ def test_stopping_start_marks_runs_in_progress(tmp_path):
     stopped = backend.run_store.get(run.run_id)
     assert stopped.status is Status.FAILED
     assert stopped.error == "The worker running this task stopped: its process was killed by SIGTERM."
+
+
+SLOW_APP = """
+import time
+from itertools import pairwise
+from datetime import timedelta
+from datetime import timedelta
+
+import taskbird
+
+pool = taskbird.Pool("etl")
+
+
+@pool.task(schedule=timedelta(seconds=1))
+def slow():
+    time.sleep(2.5)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_start_skips_scheduled_runs_while_one_is_going(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n\n[tool.taskbird]\napp = "demo_app"\n')
+    (tmp_path / "demo_app.py").write_text(SLOW_APP)
+    backend = LocalBackend(tmp_path / ".taskbird")
+
+    def runs():
+        store = backend.run_store
+        return [store.get(run_id) for run_id in store.list_ids(utcnow() - timedelta(hours=1))]
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TASKBIRD_")}
+    start = subprocess.Popen(
+        [sys.executable, "-m", "taskbird", "start", "--with-scheduler"],
+        cwd=tmp_path,
+        env=env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for(lambda: sum(run.status is Status.SUCCEEDED for run in runs()) >= 2)
+    finally:
+        start.send_signal(signal.SIGINT)
+        _, stderr = start.communicate(timeout=15)
+    assert start.returncode == 0, stderr
+
+    found = runs()
+    ran = [run for run in found if run.status is not Status.SKIPPED]
+    skipped = [run for run in found if run.status is Status.SKIPPED]
+    # About two of every three seconds are skipped, each for the run still going
+    assert len(skipped) >= 2
+    assert {run.blocked_by for run in skipped} <= {run.run_id for run in ran}
+    # One at a time: each run started after the one before it finished
+    finished = sorted((run for run in ran if run.finished_at), key=lambda run: run.started_at)
+    assert all(a.finished_at <= b.started_at for a, b in pairwise(finished))

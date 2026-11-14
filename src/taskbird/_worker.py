@@ -10,7 +10,7 @@ from taskbird._backend.abc import Backend, EnvStore, Message
 from taskbird._context import RunContext, running
 from taskbird._logs import RunLog, capture
 from taskbird._runs import Heartbeat, utcnow
-from taskbird._scheduler import downstream, enqueue
+from taskbird._scheduler import downstream, enqueue, put_queued, unfinished_runs
 from taskbird._watchdog import timed_out_error
 
 
@@ -27,6 +27,10 @@ class Worker:
     `exit_on_stop` exits, since a task's thread can't be stopped any other way, and
     whatever started it starts another (ECS, or `taskbird start`). Without
     `exit_on_stop`, as in tests, the task carries on and its result is discarded.
+
+    A scheduled run of an `overlap="queue"` task waits for its task's earlier
+    runs to finish: until they have, it goes back on the queue for
+    `backend.hold_interval` seconds each time it's claimed.
     """
 
     def __init__(
@@ -54,12 +58,41 @@ class Worker:
             run = self.run_store.get(message.run.run_id)
             if run is None:
                 print(f"No record of run {message.run.run_id}; skipping it", file=sys.stderr)
+            elif run.status is Status.QUEUED and self.hold(run):
+                pass
             else:
                 if run.status is Status.QUEUED:
                     run = self.execute(message, run)
                 # Anything else is a settle message, a duplicate delivery, or a cancelled run
                 self.settle(run)
             self._ack(message)
+
+    def hold(self, run: TaskRun) -> bool:
+        """Put a queued run back on the queue for a while if it has to wait for its task's earlier runs.
+
+        Only scheduled runs of `overlap="queue"` tasks wait. A run waits for the
+        unfinished runs of its task that were queued before it (its first attempt
+        was, for a retry), however they were queued, so two runs never wait for each other.
+        """
+        if not run.scheduled:
+            return False
+        try:
+            if self.pool.get_task(run.task).overlap != "queue":
+                return False
+        except KeyError:
+            return False  # fails as soon as it starts anyway
+        ahead = next((r for r in unfinished_runs(self.run_store, run.pool, run.task) if r.order < run.order), None)
+        if ahead is None:
+            return False
+        try:
+            self.queue.put(run, timedelta(seconds=self.backend.hold_interval))
+        except Exception:  # noqa: BLE001
+            # Better to run it alongside than lose it
+            print(f"Couldn't put {run.run_id} back on the queue to wait; running it now:", file=sys.stderr)
+            traceback.print_exc()
+            return False
+        print(f"Run {run.run_id} of {run.pool}.{run.task} is waiting for {ahead.run_id} to finish")
+        return True
 
     def _ack(self, message: Message):
         try:
@@ -203,6 +236,9 @@ class Worker:
             self.trigger_downstream(run)
             self.run_store.update(run.run_id, lambda r: None if r.settled else replace(r, settled=True))
         elif run.status is Status.FAILED:
+            # Settled, the run leaves the open runs index a moment before its retry joins it,
+            # so a scheduler tick in between can queue a run that overlaps the retry. Rare
+            # enough to accept, where queueing the retry first could leave it orphaned
             run, claimed = self.run_store.update(
                 run.run_id,
                 lambda r: replace(r, settled=True) if r.status is Status.FAILED and not r.settled else None,
@@ -224,10 +260,9 @@ class Worker:
             return False
         retry = run.retry()
         try:
-            self.run_store.put(retry)
             # Not woken: this worker picks it up if it's due now, and a delayed one is seen
             # by scaling once it's due, rather than keeping a worker waiting for it
-            self.queue.put(retry, delay)
+            put_queued(self.run_store, self.queue, retry, delay)
         except Exception:  # noqa: BLE001
             # Then this is the last attempt, and the failure handler should hear about it
             print(f"Couldn't queue a retry of {run.run_id}:", file=sys.stderr)

@@ -1,10 +1,14 @@
 import time
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 
 from taskbird import Pool, Task, TaskRun
-from taskbird._backend.abc import Backend
+from taskbird._backend.abc import Backend, Queue, RunStore
 from taskbird._inputs import check_inputs
-from taskbird._runs import Status, utcnow
+from taskbird._runs import Status, run_id_time, utcnow
+
+UNWRITTEN_GRACE = timedelta(minutes=10)
+"""How long an open runs index entry can wait for its record before it's taken for one whose writer stopped."""
 
 
 def describe_schedule(task: Task) -> list[str]:
@@ -22,6 +26,43 @@ def due_at(task: Task, since: datetime, now: datetime) -> datetime | None:
     return task.schedule.due(since, now) if task.schedule is not None else None
 
 
+def unfinished_runs(run_store: RunStore, pool: str, task: str, now: datetime | None = None) -> list[TaskRun]:
+    """A task's runs that aren't over, oldest first: queued (or waiting to be retried), running,
+    or finished but not yet settled, such as a failed run whose retry hasn't been queued yet.
+
+    Read from the open runs index, which this tidies: entries for runs that are
+    over, or whose record was never written, are removed.
+    """
+    now = now or utcnow()
+    found = []
+    for run_id in run_store.open_ids(pool, task):
+        run = run_store.get(run_id)
+        if run is None:
+            # Indexed just before its record is written, so it may be on its way
+            if now - run_id_time(run_id) > UNWRITTEN_GRACE:
+                run_store.close(pool, task, run_id)
+        elif run.over:
+            run_store.close(pool, task, run_id)
+        else:
+            found.append(run)
+    return found
+
+
+def put_queued(run_store: RunStore, queue: Queue, run: TaskRun, delay: timedelta = timedelta(0)) -> None:
+    """Record a new run and queue it.
+
+    If it can't be queued, its record is ended as failed rather than left
+    queued, where it would block its task's later scheduled runs.
+    """
+    run_store.put(run)
+    try:
+        queue.put(run, delay)
+    except Exception as e:
+        error = f"Couldn't be queued: {e!r}"
+        run_store.update(run.run_id, lambda r: replace(r.failed(error), settled=True) if not r.over else None)
+        raise
+
+
 def enqueue(
     backend: Backend,
     pool: Pool,
@@ -34,8 +75,7 @@ def enqueue(
     inputs = check_inputs(pool.get_task(task_name), inputs or {})
     queue = backend.queue(pool.pool_name)
     run = TaskRun.new(pool.pool_name, task_name, utcnow(), triggered_by, inputs)
-    backend.run_store.put(run)
-    queue.put(run)
+    put_queued(backend.run_store, queue, run)
     backend.wake(pool, 1)
     return run
 
@@ -87,8 +127,13 @@ class Scheduler:
         self.last_tick = last_tick or utcnow()
 
     def tick(self, now: datetime | None = None) -> list[TaskRun]:
-        """Enqueue every run that came due since the previous tick."""
+        """Enqueue every run that came due since the previous tick.
+
+        Returns the runs it recorded: queued, or skipped because their task's
+        previous run hadn't finished (`overlap="skip"`).
+        """
         now = now or utcnow()
+        store = self.backend.run_store
         runs = []
         for pool in self.pools:
             queue = self.backend.queue(pool.pool_name)
@@ -96,9 +141,13 @@ class Scheduler:
                 scheduled_for = due_at(task, self.last_tick, now)
                 if scheduled_for is None:
                     continue
-                run = TaskRun.new(pool.pool_name, task.name, scheduled_for)
-                self.backend.run_store.put(run)
-                queue.put(run)
+                run = TaskRun.new(pool.pool_name, task.name, scheduled_for, scheduled=True)
+                if task.overlap == "skip" and (unfinished := unfinished_runs(store, pool.pool_name, task.name, now)):
+                    run = run.skipped(blocked_by=unfinished[0].run_id)
+                    store.put(run)
+                    print(f"Skipped {task.qualified_name} for {scheduled_for}: {unfinished[0].run_id} hasn't finished")
+                else:
+                    put_queued(store, queue, run)
                 runs.append(run)
         self.last_tick = now
         return runs

@@ -126,13 +126,17 @@ class DirQueue(Queue):
 
 class DirRunStore(RunStore):
     """Run records as one JSON file per run, with its output in a .log file
-    and its attachments in a .files directory beside it."""
+    and its attachments in a .files directory beside it.
+
+    The open runs index is an empty file per run, at open/<pool>/<task>/<run_id>.
+    """
 
     def __init__(self, root: Path):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self.heartbeat_dir = root / "heartbeats"
         self.heartbeat_dir.mkdir(exist_ok=True)
+        self.open_dir = root / "open"
 
     @contextmanager
     def _locked(self):
@@ -144,8 +148,17 @@ class DirRunStore(RunStore):
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
+    def _open_path(self, pool: str, task: str, run_id: str) -> Path:
+        return self.open_dir / pool / task / run_id
+
     def put(self, run: TaskRun) -> None:
+        if not run.over:
+            path = self._open_path(run.pool, run.task, run.run_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
         _atomic_write(self.root / f"{run.run_id}.json", run.to_json())
+        if run.over:
+            self.close(run.pool, run.task, run.run_id)
 
     def get(self, run_id: str) -> TaskRun | None:
         try:
@@ -163,6 +176,15 @@ class DirRunStore(RunStore):
                 return run, False
             self.put(changed)
             return changed, True
+
+    def open_ids(self, pool: str, task: str) -> list[str]:
+        directory = self.open_dir / pool / task
+        if not directory.is_dir():
+            return []
+        return sorted(path.name for path in directory.iterdir())
+
+    def close(self, pool: str, task: str, run_id: str) -> None:
+        self._open_path(pool, task, run_id).unlink(missing_ok=True)
 
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
         _atomic_write(self.heartbeat_dir / f"{heartbeat.run_id}.json", heartbeat.to_json())
@@ -288,6 +310,7 @@ class LocalBackend(Backend):
 
     heartbeat_interval = 2.0
     log_interval = 0.5  # a local file, so cheap to save often
+    hold_interval = 2.0
 
     def __init__(self, root: Path):
         self.root = root

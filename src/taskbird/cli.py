@@ -306,6 +306,8 @@ def runs_show(project: Project, run_id: str):
         rows.append(("Duration", str(run.finished_at - run.started_at).split(".")[0]))
     if run.triggered_by is not None:
         rows.append(("Triggered by", run.triggered_by))
+    if run.blocked_by is not None:
+        rows.append(("Skipped for", f"{run.blocked_by}, which hadn't finished"))
     if run.retry_of is not None:
         rows.append(("Attempt", f"{run.attempt}, retrying {run.retry_of}"))
         rows.append(("First attempt", run.first_attempt))

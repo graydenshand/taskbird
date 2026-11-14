@@ -2,7 +2,8 @@
 
 - S3 bucket: run records (runs/<run_id>.json), their output
   (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>),
-  heartbeats of running runs (heartbeats/<run_id>.json) and scheduler state
+  heartbeats of running runs (heartbeats/<run_id>.json), an index of each
+  task's unfinished runs (open/<pool>/<task>/<run_id>) and scheduler state
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
@@ -54,7 +55,7 @@ from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment
 from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
-from taskbird._runs import Heartbeat, run_id_floor, utcnow
+from taskbird._runs import Heartbeat, Status, run_id_floor, utcnow
 from taskbird._scheduler import Scheduler
 from taskbird._source import source_fingerprint
 from taskbird._watchdog import Watchdog
@@ -111,6 +112,8 @@ RUNS_PREFIX = "runs/"
 LOGS_PREFIX = "logs/"
 ATTACHMENTS_PREFIX = "attachments/"
 HEARTBEATS_PREFIX = "heartbeats/"
+# The open runs index: an empty object per run, at open/<pool>/<task>/<run_id>
+OPEN_PREFIX = "open/"
 LAST_TICK_KEY = "scheduler/last_tick"
 CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict")
 
@@ -190,6 +193,9 @@ class S3RunStore(RunStore):
         self.bucket = bucket
 
     def put(self, run: TaskRun, **condition) -> None:
+        # Conditional puts are updates, of runs that are in the index already
+        if not condition and not run.over:
+            self.s3.put_object(Bucket=self.bucket, Key=self._open_key(run.pool, run.task, run.run_id), Body=b"")
         self.s3.put_object(
             Bucket=self.bucket,
             Key=f"{RUNS_PREFIX}{run.run_id}.json",
@@ -222,8 +228,21 @@ class S3RunStore(RunStore):
                 if e.response["Error"]["Code"] in CONFLICT_CODES:
                     continue
                 raise
+            if changed.over:
+                self.close(changed.pool, changed.task, changed.run_id)
             return changed, True
         raise BackendError(f"Couldn't update run {run_id}: it kept changing while being updated.")
+
+    def _open_key(self, pool: str, task: str, run_id: str) -> str:
+        return f"{OPEN_PREFIX}{pool}/{task}/{run_id}"
+
+    def open_ids(self, pool: str, task: str) -> list[str]:
+        prefix = f"{OPEN_PREFIX}{pool}/{task}/"
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+        return [obj["Key"].removeprefix(prefix) for page in pages for obj in page.get("Contents", [])]
+
+    def close(self, pool: str, task: str, run_id: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=self._open_key(pool, task, run_id))
 
     def put_heartbeat(self, heartbeat: Heartbeat) -> None:
         self.s3.put_object(
@@ -656,13 +675,17 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
         if last_tick is None:
             return {"queued": []}
         runs = Scheduler(backend, pools, last_tick).tick(now)
-        for run in runs:
+        queued = [run for run in runs if run.status is Status.QUEUED]
+        for run in queued:
             print(f"Queued {run.pool}/{run.task} as {run.run_id}")
         for pool in pools:
-            queued = sum(run.pool == pool.pool_name for run in runs)
-            if queued:
-                backend.wake(pool, queued)
-        return {"queued": [run.run_id for run in runs]}
+            count = sum(run.pool == pool.pool_name for run in queued)
+            if count:
+                backend.wake(pool, count)
+        return {
+            "queued": [run.run_id for run in queued],
+            "skipped": [run.run_id for run in runs if run.status is Status.SKIPPED],
+        }
 
     serve_lambda(handler)
 

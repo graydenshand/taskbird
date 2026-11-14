@@ -70,6 +70,16 @@ def _check_timeout(timeout):
     return timeout
 
 
+OVERLAP = ("skip", "queue", "allow")
+"""What a task's scheduled run does when it comes due before the task's previous run has finished. See `Pool.task()`."""
+
+
+def _check_overlap(overlap):
+    if overlap not in OVERLAP:
+        raise ValueError(f"overlap must be one of {', '.join(map(repr, OVERLAP))}, got {overlap!r}.")
+    return overlap
+
+
 MAX_RETRY_DELAY = timedelta(minutes=15)
 """The longest wait before a retry: SQS delays a message by at most 15 minutes."""
 
@@ -118,6 +128,7 @@ class Task:
         failure_handler: FailureHandler | None = None,
         retries: Retries = Retries(),
         timeout: timedelta | None = DEFAULT_TIMEOUT,
+        overlap: str = "skip",
     ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
@@ -133,6 +144,8 @@ class Task:
         self.retries = retries
         # How long a run may take before it's stopped and failed; None for no limit
         self.timeout = timeout
+        # What a scheduled run does while an earlier run hasn't finished: "skip", "queue" or "allow"
+        self.overlap = overlap
 
     @property
     def qualified_name(self) -> str:
@@ -166,6 +179,8 @@ class Pool:
       see `Pool.task()`. A task's own settings replace them.
     - timeout: how long its tasks' runs may take, unless a task sets its own; see
       `Pool.task()`. 12 hours by default; None for no limit.
+    - overlap: what its tasks' scheduled runs do when they come due before the
+      previous run has finished, unless a task sets its own; see `Pool.task()`. "skip" by default.
 
     Failure handlers run on a worker in the pool, after the run is recorded as
     failed, with the project's environment variables set, so they can read
@@ -193,6 +208,7 @@ class Pool:
         retry_delay: timedelta = timedelta(minutes=1),
         retry_backoff: float = 1.0,
         timeout: timedelta | None = DEFAULT_TIMEOUT,
+        overlap: str = "skip",
     ):
         if not POOL_NAME.fullmatch(pool_name):
             raise ValueError(f"Pool name {pool_name!r} may only contain letters, digits, '-' and '_'.")
@@ -210,6 +226,7 @@ class Pool:
         self.failure_handler = _check_failure_handler(failure_handler)
         self.retries = Retries(retries, retry_delay, retry_backoff)
         self.timeout = _check_timeout(timeout)
+        self.overlap = _check_overlap(overlap)
         self.tasks = []
         POOLS.append(self)
 
@@ -223,6 +240,7 @@ class Pool:
         retry_delay: timedelta | None = None,
         retry_backoff: float | None = None,
         timeout=...,
+        overlap: str | None = None,
     ):
         """A decorator to define a task.
 
@@ -240,6 +258,13 @@ class Pool:
         - timeout: how long a run may take, as a timedelta. A run still going after
           that is stopped, and fails with "Timed out after ..."; it counts as a failed
           attempt for retries. The pool's (12 hours by default) if not given; None for no limit
+        - overlap: what a scheduled run does when it comes due while an earlier run of
+          this task, however it was queued, is still queued, running, or waiting to be retried:
+          - "skip": it isn't queued, and is recorded as skipped (the pool's default, "skip", by default)
+          - "queue": it's queued, and waits for the earlier runs to finish before it starts
+          - "allow": it's queued, and runs alongside them if a worker is free
+          Only scheduled runs (and their retries) are skipped or held: runs queued by hand,
+          by `enqueue()` or by `run_after` always start as soon as a worker is free.
         """
         # Checked at definition, so mistakes fail at import rather than in the scheduler
         parsed = make_schedule(schedule, tz)
@@ -247,6 +272,9 @@ class Pool:
         overrides = {"retries": retries, "delay": retry_delay, "backoff": retry_backoff}
         retry_settings = replace(self.retries, **{k: v for k, v in overrides.items() if v is not None})
         timeout = self.timeout if timeout is ... else _check_timeout(timeout)
+        if overlap is not None and parsed is None:
+            raise ValueError("overlap only applies to scheduled runs, so it needs a schedule.")
+        overlap = self.overlap if overlap is None else _check_overlap(overlap)
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -276,6 +304,7 @@ class Pool:
                     failure_handler=failure_handler or self.failure_handler,
                     retries=retry_settings,
                     timeout=timeout,
+                    overlap=overlap,
                 )
             )
             return func

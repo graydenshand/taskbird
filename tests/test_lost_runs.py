@@ -323,7 +323,7 @@ def test_dead_letter_message_of_a_live_worker_leaves_its_run(pools, backend):
 
 
 class FakeS3:
-    """Just enough S3 for run records: conditional puts on ETags."""
+    """Just enough S3 for run records: conditional puts on ETags, and listing by prefix."""
 
     class exceptions:
         class NoSuchKey(Exception):
@@ -340,14 +340,28 @@ class FakeS3:
         body, etag = self.objects[Key]
         return {"Body": io.BytesIO(body), "ETag": etag}
 
-    def put_object(self, Bucket, Key, Body, ContentType, IfMatch=None):
-        if self.before_put is not None:
+    def put_object(self, Bucket, Key, Body, ContentType=None, IfMatch=None):
+        if self.before_put is not None and Key.startswith("runs/"):
             hook, self.before_put = self.before_put, None
             hook()
         if IfMatch is not None and self.objects.get(Key, (None, None))[1] != IfMatch:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.versions += 1
         self.objects[Key] = (Body, f'"{self.versions}"')
+
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        s3 = self
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix):
+                keys = sorted(key for key in s3.objects if key.startswith(Prefix))
+                return [{"Contents": [{"Key": key} for key in keys]}]
+
+        return Paginator()
 
 
 def test_s3_update_retries_when_another_writer_wins():
