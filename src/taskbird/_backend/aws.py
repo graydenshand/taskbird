@@ -4,7 +4,9 @@
   (logs/<run_id>.log), their attachments (attachments/<run_id>/<name>),
   heartbeats of running runs (heartbeats/<run_id>.json), an index of each
   task's unfinished runs (open/<pool>/<task>/<run_id>), the runs holding each
-  task's max_active slots (slots/<pool>/<task>.json) and scheduler state
+  task's max_active slots (slots/<pool>/<task>.json) and scheduler state.
+  The target's `retention` and `attachment_retention` settings become
+  lifecycle rules that expire runs/, logs/ and attachments/; nothing else expires
 - Per pool: SQS queue (plus dead letter queue), ECS Fargate service, and
   autoscaling on queue depth
 - Scheduler: Lambda invoked once a minute by EventBridge. It also starts a
@@ -120,6 +122,10 @@ OPEN_PREFIX = "open/"
 # Each task's max_active slots: a JSON list of the run ids holding them, at slots/<pool>/<task>.json
 SLOTS_PREFIX = "slots/"
 LAST_TICK_KEY = "scheduler/last_tick"
+# What `retention` expires (`attachment_retention` expires ATTACHMENTS_PREFIX). Nothing the scheduler needs is under them
+RETENTION_PREFIXES = (RUNS_PREFIX, LOGS_PREFIX)
+# Parts of uploads a worker didn't finish (attachments are uploaded in parts) are billed until they're removed
+INCOMPLETE_UPLOAD_DAYS = 7
 CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict")
 
 
@@ -734,7 +740,37 @@ SETTINGS = {
     "policies": list,
     "statements": list,
     "pools": dict,
+    "retention": str,
+    "attachment_retention": str,
 }
+
+RETENTION = re.compile(r"([1-9][0-9]*)d")
+
+
+def _days(target: Target, key: str) -> int | None:
+    value = target.settings.get(key)
+    if value is None:
+        return None
+    match = RETENTION.fullmatch(value)
+    if match is None:
+        raise DeployError(f'`{key}` for target {target.name!r} must be a number of days, e.g. "90d", got {value!r}.')
+    return int(match[1])
+
+
+def retention_days(target: Target) -> tuple[int | None, int | None]:
+    """How many days run records and logs are kept, then attachments; None to keep them forever.
+
+    Attachments are kept as long as their runs unless `attachment_retention` says otherwise.
+    """
+    runs, attachments = _days(target, "retention"), _days(target, "attachment_retention")
+    if attachments is None:
+        return runs, runs
+    if runs is not None and attachments > runs:
+        raise DeployError(
+            f"`attachment_retention` for target {target.name!r} can't be longer than `retention`:"
+            " attachments can't be found once their run is gone."
+        )
+    return runs, attachments
 
 
 def check_settings(target: Target):
@@ -747,6 +783,7 @@ def check_settings(target: Target):
         if key in target.settings and not isinstance(target.settings[key], kind):
             hint = " (quote it: account IDs can start with 0)" if key == "account" else ""
             raise DeployError(f"`{key}` for target {target.name!r} must be a {kind.__name__}{hint}.")
+    retention_days(target)
 
 
 def target_session(target: Target) -> boto3.Session:
@@ -1274,12 +1311,15 @@ def build_template(
     *,
     target: str,
     schedules: bool = True,
+    retention: int | None = None,
+    attachment_retention: int | None = None,
 ) -> dict:
     """The CloudFormation template for a project.
 
     `permissions` maps pool names to what their workers may do. Without
     `schedules`, the scheduler never runs, so tasks only run when queued by hand,
-    by run_after or by enqueue().
+    by run_after or by enqueue(). `retention` and `attachment_retention` are how
+    many days to keep run records and logs, and attachments; None keeps them forever.
     """
     if len(f"{stack}-scheduler") > 64:
         raise DeployError(
@@ -1317,7 +1357,8 @@ def build_template(
                     "BlockPublicPolicy": True,
                     "IgnorePublicAcls": True,
                     "RestrictPublicBuckets": True,
-                }
+                },
+                "LifecycleConfiguration": {"Rules": _lifecycle_rules(retention, attachment_retention)},
             },
         },
         "Cluster": {"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": stack}},
@@ -1444,6 +1485,34 @@ def build_template(
     }
 
 
+def _lifecycle_rules(retention: int | None, attachment_retention: int | None) -> list[dict]:
+    """S3 lifecycle rules for the bucket. S3 deletes what they expire, at no cost, usually within a day of it expiring.
+
+    An object's age counts from when it was last written: for a run record, its
+    last change of status, so usually when the run finished.
+    """
+    rules = [
+        {
+            "Id": "abort-incomplete-uploads",
+            "Status": "Enabled",
+            "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": INCOMPLETE_UPLOAD_DAYS},
+        }
+    ]
+    expiring = [(prefix, retention) for prefix in RETENTION_PREFIXES]
+    expiring.append((ATTACHMENTS_PREFIX, attachment_retention))
+    for prefix, days in expiring:
+        if days is not None:
+            rules.append(
+                {
+                    "Id": f"expire-{prefix.rstrip('/')}",
+                    "Status": "Enabled",
+                    "Prefix": prefix,
+                    "ExpirationInDays": days,
+                }
+            )
+    return rules
+
+
 def _stack_status(cfn, stack: str) -> str | None:
     try:
         return cfn.describe_stacks(StackName=stack)["Stacks"][0]["StackStatus"]
@@ -1558,6 +1627,7 @@ def deploy(root: Path, project: str | None, target: Target, app: str, pools: lis
     config = target.settings
     check_settings(target)
     permissions = find_permissions(config, pools)  # before the slow image build
+    retention, attachment_retention = retention_days(target)
     stack = target_stack(project, target)
     with _aws_errors():
         session = target_session(target)
@@ -1574,6 +1644,8 @@ def deploy(root: Path, project: str | None, target: Target, app: str, pools: lis
             permissions,
             target=target.name,
             schedules=config.get("schedules", True),
+            retention=retention,
+            attachment_retention=attachment_retention,
         )
         apply_stack(session, stack, template)
     print(f"Deployed {stack} ({image.uri}).")

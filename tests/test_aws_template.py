@@ -1,7 +1,20 @@
 import pytest
 
 import taskbird
-from taskbird._backend.aws import DeployError, Network, build_template, find_permissions
+from taskbird._backend.aws import (
+    ATTACHMENTS_PREFIX,
+    HEARTBEATS_PREFIX,
+    LAST_TICK_KEY,
+    OPEN_PREFIX,
+    RETENTION_PREFIXES,
+    SLOTS_PREFIX,
+    DeployError,
+    Network,
+    build_template,
+    find_permissions,
+    retention_days,
+)
+from taskbird._config import Target
 from taskbird._images import LINUX_ARM64, Image
 
 
@@ -122,3 +135,58 @@ def test_disk_fargate_cant_give_is_rejected(pools, disk):
     taskbird.Pool("big", disk=disk)
     with pytest.raises(DeployError, match="disk="):
         build(pools)
+
+
+def lifecycle(template):
+    """The bucket's expiry rules, as {prefix: days}."""
+    rules = template["Resources"]["Bucket"]["Properties"]["LifecycleConfiguration"]["Rules"]
+    return {rule["Prefix"]: rule["ExpirationInDays"] for rule in rules if "ExpirationInDays" in rule}
+
+
+def build_with_retention(pools, settings):
+    retention, attachment_retention = retention_days(Target("prod", "aws", settings))
+    return build_template(
+        "taskbird-demo",
+        "app",
+        pools,
+        Image("example@sha256:0", LINUX_ARM64),
+        Network("vpc-0", ["subnet-0"], assign_public_ip=True),
+        target="prod",
+        retention=retention,
+        attachment_retention=attachment_retention,
+    )
+
+
+def test_history_is_kept_forever_by_default(pools):
+    taskbird.Pool("etl")
+    template = build_with_retention(pools, {})
+    assert lifecycle(template) == {}
+    # Unfinished uploads are cleaned up regardless
+    rules = template["Resources"]["Bucket"]["Properties"]["LifecycleConfiguration"]["Rules"]
+    assert [rule["AbortIncompleteMultipartUpload"] for rule in rules] == [{"DaysAfterInitiation": 7}]
+
+
+def test_retention_expires_runs_logs_and_attachments(pools):
+    taskbird.Pool("etl")
+    assert lifecycle(build_with_retention(pools, {"retention": "90d"})) == {
+        "runs/": 90,
+        "logs/": 90,
+        "attachments/": 90,
+    }
+
+
+def test_attachments_can_expire_sooner(pools):
+    taskbird.Pool("etl")
+    assert lifecycle(build_with_retention(pools, {"retention": "90d", "attachment_retention": "30d"})) == {
+        "runs/": 90,
+        "logs/": 90,
+        "attachments/": 30,
+    }
+    # Or alone, keeping runs forever
+    assert lifecycle(build_with_retention(pools, {"attachment_retention": "30d"})) == {"attachments/": 30}
+
+
+def test_retention_never_touches_scheduler_state():
+    kept = (LAST_TICK_KEY, OPEN_PREFIX, SLOTS_PREFIX, HEARTBEATS_PREFIX)
+    for prefix in (*RETENTION_PREFIXES, ATTACHMENTS_PREFIX):
+        assert not any(key.startswith(prefix) for key in kept)
