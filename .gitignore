@@ -11,3 +11,6 @@ wheels/
 
 # taskbird local backend state
 .taskbird/
+
+
+.python-version
