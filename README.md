@@ -156,7 +156,7 @@ stopping), and its queued and in progress runs. Locally, only the queue is count
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
 
 The time window picks which runs to list: a preset from the last hour to the last 30 days, or "Custom…" from a date
-and time to another (or to now, if left empty). The page's URL keeps it, e.g. `?window=7d`, so a view can be
+and time up to now, or, after clicking "now", to another time. The page's URL keeps it, e.g. `?window=7d`, so a view can be
 bookmarked or shared. Up to 200 runs
 load at first; for a busy window, "Show more" loads more, up to 1,000.
 

@@ -167,7 +167,9 @@
   <span id="range" hidden>
     <input id="since" type="datetime-local" title="Runs queued since this time, in your time zone" aria-label="From">
     <span class="muted">to</span>
-    <input id="until" type="datetime-local" title="Runs queued before this time, in your time zone. Empty for now." aria-label="To">
+    <button id="until-now" type="button" title="Runs up to now. Click to end the window at a time instead.">now</button>
+    <input id="until" type="datetime-local" hidden title="Runs queued before this time, in your time zone" aria-label="To">
+    <button id="until-clear" type="button" hidden title="Up to now instead" aria-label="Up to now instead">×</button>
   </span>
 </header>
 <main>
@@ -194,12 +196,14 @@ const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 // find: the run id filter, lowercase; part of an id filters the window's runs, a whole id looks the run up
 // found / findError: the run a whole id found, from any time, or why it wasn't
 // openFound: a whole id to expand once it's found
+// range: a custom window's start and end, as datetime-local values ("" for an end of now)
 // limit: how many of the window's runs to load, newest first; limited: whether the window has more than that
 // open: the rows expanded, by row key (see rows()); attempt: row key -> the attempt shown in its detail, if not the latest
 const state = {
   project: null, env: null, deployment: null, runs: [], poolStatus: {}, status: null, pool: null, task: null,
   open: new Set(), attempt: new Map(), logs: new Map(), files: new Map(), vars: null, varsError: null,
   find: "", found: null, findError: null, openFound: null, limit: 200, limited: false,
+  range: { since: "", until: "" },
 };
 const MAX_LIMIT = 1000;  // as the server caps it
 const RUN_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
@@ -216,32 +220,40 @@ const WINDOW_UNIT_MS = { h: 3600e3, d: 86400e3 };
 /** A Date as a datetime-local input's value: local time, to the minute. */
 const localInput = (d) => new Date(d - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
 
-/** A datetime-local input's time, or null if it's empty. Without an offset, it's read as local time. */
-function pickedTime(input) {
-  const picked = new Date(input.value);
-  return input.value && !isNaN(picked) ? picked : null;
+/** A datetime-local value's time, or null if it's empty. Without an offset, it's read as local time. */
+function pickedTime(value) {
+  const picked = new Date(value);
+  return value && !isNaN(picked) ? picked : null;
 }
 
 /** The time window: when it starts (null for the server's default) and ends (null for now). */
 function timeWindow() {
   const value = $("window").value;
-  if (value === "custom") return { since: pickedTime($("since")), until: pickedTime($("until")) };
+  if (value === "custom") return { since: pickedTime(state.range.since), until: pickedTime(state.range.until) };
   const [, n, unit] = value.match(/^(\d+)([hd])$/);
   return { since: new Date(Date.now() - n * WINDOW_UNIT_MS[unit]), until: null };
 }
 
-/** Show the window picked and keep it in the URL. `since` and `until` are datetime-local values, for a custom one. */
+/**
+ * Show the window picked and keep it in the URL. For a custom one, `since` and `until` are datetime-local
+ * values to change it to: `until` "" for up to now, null to keep either as it is.
+ */
 function setWindow(value, since = null, until = null) {
   const custom = value === "custom";
   // A custom window starts from where the window was, so there's always a time to adjust
-  if (custom && !since && !$("since").value) since = localInput(timeWindow().since ?? new Date(Date.now() - 86400e3));
+  if (custom && !since && !state.range.since) since = localInput(timeWindow().since ?? new Date(Date.now() - 86400e3));
   $("window").value = value;
-  if (since) $("since").value = since;
-  if (until !== null) $("until").value = until;
+  if (since) state.range.since = since;
+  if (until !== null) state.range.until = until;
+  $("since").value = state.range.since;
+  $("until").value = state.range.until;
+  // Up to now unless an end is picked
+  $("until").hidden = $("until-clear").hidden = !state.range.until;
+  $("until-now").hidden = !!state.range.until;
   $("range").hidden = !custom;
   const url = new URL(location);
-  url.searchParams.set("window", custom ? $("since").value : value);
-  if (custom && $("until").value) url.searchParams.set("until", $("until").value);
+  url.searchParams.set("window", custom ? state.range.since : value);
+  if (custom && state.range.until) url.searchParams.set("until", state.range.until);
   else url.searchParams.delete("until");
   history.replaceState(null, "", url);
   state.limit = 200;
@@ -922,8 +934,25 @@ async function main() {
   $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   $("env").addEventListener("change", (e) => switchEnv(e.target.value));
   $("window").addEventListener("change", (e) => { setWindow(e.target.value); refresh(); });
-  $("since").addEventListener("change", (e) => { if (e.target.value) { setWindow("custom", e.target.value); refresh(); } });
-  $("until").addEventListener("change", (e) => { setWindow("custom", null, e.target.value); refresh(); });
+  // A datetime-local input has no value until both its date and time are filled in, so the window
+  // keeps the last whole time picked rather than changing with a half-edited one
+  for (const [id, side] of [["since", 0], ["until", 1]]) {
+    $(id).addEventListener("change", (e) => {
+      if (!e.target.value) {
+        setStatus("Pick a time as well as a date.", true);
+        return;
+      }
+      setWindow("custom", ...(side ? [null, e.target.value] : [e.target.value]));
+      refresh();
+    });
+  }
+  // The end starts at the current minute's end, so the window still holds every run so far
+  $("until-now").addEventListener("click", () => {
+    setWindow("custom", null, localInput(new Date(Date.now() + 60e3)));
+    $("until").focus();
+    refresh();
+  });
+  $("until-clear").addEventListener("click", () => { setWindow("custom", null, ""); refresh(); });
   $("find").addEventListener("input", (e) => setFind(e.target.value, { typed: true }));
   const params = new URL(location).searchParams;
   // e.g. from `taskbird ui --run <id>`; looked up once the environment is chosen
