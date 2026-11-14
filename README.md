@@ -170,7 +170,11 @@ tags as cost allocation tags in the Billing console gives you actual costs in Co
 ```sh
 taskbird enqueue happy_new_year
 taskbird enqueue ingest --input path=data/2026-11.csv  # with inputs
+taskbird enqueue ingest --wait --timeout 30m           # wait for it, e.g. in CI
 ```
+
+With `--wait`, `enqueue` waits for the run to finish, and for its [retries](#retries) if it fails and has any left,
+then exits 0 if it succeeded and 1 if it failed, was cancelled, or is still going after `--timeout`.
 
 ## When to use `run_after`
 
@@ -236,6 +240,34 @@ has workers. Give it [`max_active`](#how-many-runs-at-once) to bound that.
 Prefer `run_after` when one task should always follow another: it's declared up front,
 so `taskbird tasks` shows it. The advice above about pipelines applies to `enqueue()` too.
 
+## Checking on runs from code
+
+`enqueue()` returns the run as it was queued. To see what's happened to it since, e.g. from a web server that
+offloads work to taskbird:
+
+```python
+run = taskbird.enqueue(ingest, path="data/2026-11.csv")
+
+run = taskbird.get_run(run.run_id)  # its latest record; None if there's no such run
+run = taskbird.wait(run, timeout=600)  # wait for it to finish, and return its final record
+if run.status is not taskbird.Status.SUCCEEDED:
+    print(run.error)
+print(taskbird.get_log(run))  # what it printed, as saved so far
+
+# Recent runs, newest first: of a task (a task function, or "<pool>.<task>"), with a status, since a
+# datetime or for a timedelta back from now (a day by default), and at most `limit` (100 by default)
+failed = taskbird.runs(ingest, status="failed", since=timedelta(days=7), limit=20)
+```
+
+`wait()` raises `TimeoutError` if the run is still going after `timeout` (seconds, or a timedelta; no limit by
+default). A run that fails and is [retried](#retries) is followed to its retries, so `wait()` returns the last attempt,
+whose `run_id` differs from the one you passed: its `attempt` says how many tries it took. `get_log()` and `wait()`
+take a `TaskRun` or a run id.
+
+These act on the same target as `enqueue()`: inside a task, its worker's; elsewhere, the CLI's. Waiting inside a
+task holds up its worker, so waiting there on a run in the same pool can wait forever if the pool has no other
+worker free.
+
 ## Task inputs
 
 A run can pass keyword arguments to its task, so a run can be about one specific thing:
@@ -294,6 +326,14 @@ fails is kept, so you can see how far the task got. Attaching the same name agai
 
 Names may use letters, digits, spaces and `._()-`, and can't start with `.`. Locally, attachments are stored under
 `.taskbird/runs/<run_id>.files/`. On AWS they're stored in the deployment's bucket under `attachments/<run_id>/`.
+
+They can also be downloaded from the command line:
+
+```sh
+taskbird attachments list <run_id>                   # names and sizes
+taskbird attachments get <run_id> report.pdf         # saved as ./report.pdf
+taskbird attachments get <run_id> report.pdf -o -    # to stdout
+```
 
 `attach()` only works in the thread that runs the task. Calling it from a thread the task started raises an error.
 
@@ -368,7 +408,8 @@ def send_invoices(): ...
 Each attempt is a new run with the same inputs and its own log. `taskbird ui` lists
 them as one run, with the latest attempt's status, so a run that succeeded on a retry
 doesn't count as a failure; open it to see each attempt. On the `TaskRun`, `attempt`
-counts from 1, `retry_of` is the attempt before, and `first_attempt` is the id every attempt shares. Tasks with `run_after` are queued once, after the
+counts from 1, `retry_of` is the attempt before, `retried_by` the attempt after (on a failed run that was retried),
+and `first_attempt` is the id every attempt shares. Tasks with `run_after` are queued once, after the
 attempt that succeeds, and a [failure handler](#failure-alerts) is called once, after the last attempt fails.
 
 Retries use the task's settings at the time the run fails, so a deploy that
@@ -478,16 +519,32 @@ or if your code can't be imported at all.
 ## Monitoring
 
 ```sh
-taskbird tasks               # list every task, as <pool>.<task>, and what triggers it
-taskbird ui                  # browse run history for the local target
-taskbird --target prod ui    # ... or a deployment, using your own AWS credentials
-taskbird runs show <run_id>  # one run: status, times, inputs, attachments, error
-taskbird logs <run_id>       # one run's output
-taskbird cancel <run_id>     # cancel a queued or running run
-taskbird ui --run <run_id>   # the UI, opened on one run
+taskbird tasks                  # list every task, as <pool>.<task>, and what triggers it
+taskbird ui                     # browse run history for the local target
+taskbird --target prod ui       # ... or a deployment, using your own AWS credentials
+taskbird runs                   # recent runs, newest first
+taskbird runs show <run_id>     # one run: status, times, inputs, attachments, error
+taskbird logs <run_id>          # one run's output
+taskbird logs -f <run_id>       # ... printed as it's saved, until the run finishes
+taskbird attachments get <run_id> <name>  # download a file the run attached
+taskbird cancel <run_id>        # cancel a queued or running run
+taskbird ui --run <run_id>      # the UI, opened on one run
 ```
 
-Serves a page on localhost that lists recent runs, shows their errors, and can
+`taskbird runs` lists the last day's runs, 20 at most. Narrow it down with `--task <pool>.<task>`, `--status`
+(repeatable), `--since` (a duration such as `12h` or `7d`, or a date or time such as `2026-11-01`) and `--limit`.
+`--json` prints them as a JSON array instead of a table, and works with `runs show` too:
+
+```sh
+taskbird --target prod runs --task etl.ingest --status failed --since 7d
+taskbird runs --json | jq -r '.[] | select(.status == "failed") | .run_id'
+```
+
+A running task's output is saved every 5 seconds, so `logs -f` runs up to that far behind it.
+
+`taskbird ui`:
+
+serves a page on localhost that lists recent runs, shows their errors, and can
 queue a task outside its schedule, and switch between targets. Nothing extra is deployed for it.
 
 ## Targets

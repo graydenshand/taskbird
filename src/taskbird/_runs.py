@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -26,6 +27,10 @@ class Status(StrEnum):
 
 TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED, Status.CANCELLED})
 """Statuses a run never leaves, so their records can be cached."""
+
+
+RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+"""What run ids look like; checked before one reaches a file path or S3 key."""
 
 
 def utcnow() -> datetime:
@@ -109,6 +114,8 @@ class TaskRun:
     attempt: int = 1
     retry_of: str | None = None
     first_attempt: str | None = None
+    # The next attempt's id, set on a failed run as it's settled, if it's retried
+    retried_by: str | None = None
     # Whether what follows the run's end has happened: queueing its run_after
     # tasks, or its retry or failure handler. See Worker.settle
     settled: bool = False

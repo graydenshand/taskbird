@@ -44,11 +44,26 @@ from datetime import timedelta
 
 from ._attachments import attach
 from ._enqueue import enqueue
+from ._history import get_log, get_run, runs, wait
 from ._inputs import InputError
 from ._runs import Status, TaskRun
 from ._schedule import Schedule, make_schedule
 
-__all__ = ["POOLS", "FailureHandler", "InputError", "Pool", "Status", "Task", "TaskRun", "attach", "enqueue"]
+__all__ = [
+    "POOLS",
+    "FailureHandler",
+    "InputError",
+    "Pool",
+    "Status",
+    "Task",
+    "TaskRun",
+    "attach",
+    "enqueue",
+    "get_log",
+    "get_run",
+    "runs",
+    "wait",
+]
 
 FailureHandler = Callable[[TaskRun], object]
 """Called with a run after it fails. See `Pool`."""

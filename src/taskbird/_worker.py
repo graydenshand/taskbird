@@ -228,15 +228,22 @@ class Worker:
             # Settled, the run leaves the open runs index a moment before its retry joins it,
             # so a scheduler tick in between can queue a run on_max_active="skip" would have
             # skipped. It still waits for a slot, so it never runs past max_active
+            # The next attempt's id is recorded as the run is settled, so whoever waits on the run
+            # can follow it to its retry the moment it's over
+            retry, delay = self.next_attempt(run)
             run, claimed = self.run_store.update(
                 run.run_id,
-                lambda r: replace(r, settled=True) if r.status is Status.FAILED and not r.settled else None,
+                lambda r: (
+                    replace(r, settled=True, retried_by=retry and retry.run_id)
+                    if r.status is Status.FAILED and not r.settled
+                    else None
+                ),
             )
-            if claimed and not self.retry(run):
+            if claimed and not (retry is not None and self.retry(run, retry, delay)):
                 self.handle_failure(run)
 
-    def retry(self, run: TaskRun) -> bool:
-        """Queue the next attempt at a failed run, if its task has tries left. False if it doesn't.
+    def next_attempt(self, run: TaskRun) -> tuple[TaskRun | None, timedelta | None]:
+        """The next attempt at a failed run, and the wait before it, if its task has tries left.
 
         Settings come from the task as it's defined now; a task that's been
         renamed or removed since its run was queued isn't retried.
@@ -244,10 +251,13 @@ class Worker:
         try:
             delay = self.pool.get_task(run.task).retries.delay_after(run.attempt)
         except KeyError:
-            return False
+            return None, None
         if delay is None:
-            return False
-        retry = run.retry()
+            return None, None
+        return run.retry(), delay
+
+    def retry(self, run: TaskRun, retry: TaskRun, delay: timedelta) -> bool:
+        """Queue `retry`, the next attempt at `run`. False if it couldn't be."""
         try:
             # Not woken: this worker picks it up if it's due now, and a delayed one is seen
             # by scaling once it's due, rather than keeping a worker waiting for it
@@ -256,6 +266,12 @@ class Worker:
             # Then this is the last attempt, and the failure handler should hear about it
             print(f"Couldn't queue a retry of {run.run_id}:", file=sys.stderr)
             traceback.print_exc()
+            try:
+                self.run_store.update(
+                    run.run_id, lambda r: replace(r, retried_by=None) if r.retried_by == retry.run_id else None
+                )
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()  # whoever waits on it sees the retry never appears
             return False
         print(f"Queued attempt {retry.attempt} of {run.pool}.{run.task} as {retry.run_id}, in {delay}")
         return True

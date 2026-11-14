@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from taskbird._context import current
 
 if TYPE_CHECKING:
-    from taskbird import TaskRun
+    from taskbird import Pool, Task, TaskRun
     from taskbird._backend.abc import Backend
 
 
@@ -35,19 +35,37 @@ def enqueue(task: Callable, /, **inputs) -> TaskRun:
             taskbird.enqueue(transcribe, video_id=video_id)
     ```
     """
-    from taskbird import POOLS
     from taskbird._scheduler import enqueue as enqueue_run
 
     context = current()
-    pools = context.pools if context is not None else POOLS
-    match = next(((pool, t) for pool in pools for t in pool.tasks if t.func is task), None)
-    if match is None:
-        raise ValueError(f"taskbird.enqueue() takes a task function, got {task!r}.")
-    pool, found = match
+    pool, found = find_task_function(task, "taskbird.enqueue()")
     if context is None:
-        backend = _project_backend(Path.cwd(), os.environ.get("TASKBIRD_TARGET"))
-        return enqueue_run(backend, pool, found.name, inputs=inputs)
+        return enqueue_run(current_backend(), pool, found.name, inputs=inputs)
     return enqueue_run(context.backend, pool, found.name, triggered_by=context.run_id, inputs=inputs)
+
+
+def current_pools() -> list[Pool]:
+    """Every pool in the project: the worker's inside a task, else those defined so far."""
+    from taskbird import POOLS
+
+    context = current()
+    return context.pools if context is not None else POOLS
+
+
+def find_task_function(func: Callable, caller: str) -> tuple[Pool, Task]:
+    """The task `func` defines, and its pool; ValueError naming `caller` if it isn't a task function."""
+    match = next(((pool, t) for pool in current_pools() for t in pool.tasks if t.func is func), None)
+    if match is None:
+        raise ValueError(f"{caller} takes a task function, got {func!r}.")
+    return match
+
+
+def current_backend() -> Backend:
+    """Where SDK functions act: the worker's target inside a task, else the project's, like the CLI."""
+    context = current()
+    if context is not None:
+        return context.backend
+    return _project_backend(Path.cwd(), os.environ.get("TASKBIRD_TARGET"))
 
 
 @cache

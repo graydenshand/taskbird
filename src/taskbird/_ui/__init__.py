@@ -6,7 +6,8 @@ infrastructure to be monitored.
 
 The server is a small JSON API plus one static page. Finished runs never
 change, so it caches them: each refresh lists the window's run ids and only
-fetches records that are new or still queued / running.
+fetches records that are new or still queued / running. Listing is shared
+with `taskbird runs` and `taskbird.runs()`, in _history.
 
 Every target is available as an environment to switch between, starting with
 the one `--target` picked; API requests say which with `target`.
@@ -30,7 +31,6 @@ import shutil
 import threading
 import traceback
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from http import HTTPStatus
@@ -43,6 +43,7 @@ from taskbird import Pool, TaskRun
 from taskbird._attachments import Attachment, check_attachment_name
 from taskbird._backend import deployment, make_backend, make_env_store
 from taskbird._backend.abc import Backend, BackendError, EnvStore, PoolStatus, Var, check_var_name
+from taskbird._history import find_runs
 from taskbird._inputs import InputError, params
 from taskbird._runs import TERMINAL, utcnow
 from taskbird._scheduler import cancel_run, describe_schedule, enqueue, find_task
@@ -62,8 +63,6 @@ VAR_PATH = re.compile(r"/api/vars/(?P<name>[^/]+)")
 DEFAULT_HOURS = 24
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
-# Fetching runs one request each is slow against S3 unless done in parallel
-FETCH_THREADS = 16
 
 
 class RunCache:
@@ -75,23 +74,13 @@ class RunCache:
         self._logs: dict[str, str] = {}
         self._attachments: dict[str, list[Attachment]] = {}
         self._lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(FETCH_THREADS)
 
     def recent(self, since_hours: float, limit: int) -> list[TaskRun]:
         """Up to `limit` runs created in the last `since_hours`, newest first."""
-        ids = self.backend.run_store.list_ids(utcnow() - timedelta(hours=since_hours))
-        ids = ids[-limit:][::-1]
-        with self._lock:
-            stale = [run_id for run_id in ids if run_id not in self._runs or self._runs[run_id].status not in TERMINAL]
-        fetched = self._pool.map(self.backend.run_store.get, stale)
-        with self._lock:
-            for run in fetched:
-                if run is not None:
-                    self._runs[run.run_id] = run
-            return [self._runs[run_id] for run_id in ids if run_id in self._runs]
+        return find_runs(self.backend.run_store, utcnow() - timedelta(hours=since_hours), limit=limit, get=self.get)
 
     def get(self, run_id: str) -> TaskRun | None:
-        """One run by id, from any time: for finding a run outside the window."""
+        """One run by id, from the cache if it's finished."""
         with self._lock:
             run = self._runs.get(run_id)
             if run is not None and run.status in TERMINAL:
