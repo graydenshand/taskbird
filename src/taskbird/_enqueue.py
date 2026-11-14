@@ -1,5 +1,7 @@
 """`taskbird.enqueue()`: queue a run of a task from code, such as another task."""
 
+from __future__ import annotations
+
 import os
 from collections.abc import Callable
 from functools import cache

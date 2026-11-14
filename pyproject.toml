@@ -3,7 +3,7 @@ name = "taskbird"
 version = "0.1.0"
 description = "Lightweight python orchestration"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.11"
 dependencies = [
     "boto3>=1.43.118",
     "click>=8.5.0",
@@ -24,6 +24,8 @@ taskbird = "taskbird.cli:cli"
 
 [tool.ruff]
 line-length = 120
+# The oldest Python in requires-python, so newer syntax is caught
+target-version = "py311"
 
 [tool.uv.workspace]
 members = [

@@ -20,7 +20,7 @@ def source_fingerprint(root: Path) -> str | None:
             capture_output=True,
             check=True,
         ).stdout
-    except OSError, subprocess.CalledProcessError:
+    except (OSError, subprocess.CalledProcessError):
         return None
     digest = hashlib.sha256()
     for name in sorted(set(filter(None, listing.split(b"\0")))):

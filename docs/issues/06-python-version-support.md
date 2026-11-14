@@ -1,31 +1,14 @@
-# Support older Python versions
+# Support older Python versions: deploy check
 
-**Priority:** high, because it's the biggest limit on who can adopt taskbird
+**Priority:** high, the last step before 06 is done
 
-## Problem
+The floor is now 3.11 (`requires-python = ">=3.11"`, ruff `target-version = "py311"`), and the test suite passes on
+3.11, 3.12, 3.13 and 3.14. The example project runs locally on 3.11. CI across those versions is part of 09.
 
-`pyproject.toml` has `requires-python = ">=3.14"`. Taskbird runs inside the user's project (it's imported by their
-task modules, and the worker image is built from their environment), so its minimum Python version becomes theirs.
-Many teams are on 3.11–3.13 and are held there by their dependencies, and they can't install taskbird at all.
-
-## Work
-
-1. Pick a floor. 3.12 is probably the practical one. 3.11 widens the audience further but costs more changes.
-2. Find what needs 3.14 (or 3.13), e.g.:
-   - `uuid.uuid7()` in `src/taskbird/_runs.py` is new in 3.14. Needs a small local implementation (48-bit ms
-     timestamp + random bits), and the code relies on uuid7 ids sorting by creation time.
-   - Deferred evaluation of annotations (3.14): return types like `-> TaskRun` inside the `TaskRun` class body and
-     forward references across modules will fail at import on earlier versions without
-     `from __future__ import annotations`.
-   - Anything else ruff's `UP` rules or a test run on the older version turns up.
-3. Set `requires-python`, and set ruff's `target-version` to match, so newer syntax is caught.
-4. Check the image build in `src/taskbird/_images.py`: it builds on `python:<version>-slim`, so make sure the version
-   follows the user's project, not taskbird's.
-5. Check the scheduler Lambda: Lambda's managed Python runtimes lag behind releases. If the scheduler runs in a
-   container image this doesn't matter. Otherwise, the floor has to be a version Lambda supports.
-6. Test against every supported version in CI (see 09).
+The scheduler Lambda runs the project image (`PackageType: Image`), so Lambda's managed runtimes don't limit the
+floor. The image's Python comes from the project's `.python-version`, else the interpreter running `taskbird deploy`.
 
 ## Done when
 
-- Tests pass on every version from the floor to 3.14.
-- The example project deploys and runs on the oldest supported version.
+- The example project deploys to AWS and runs on 3.11: put `3.11` in `example/.python-version`, run
+  `taskbird deploy`, enqueue `default.hello`, and check it succeeds and the schedule fires.

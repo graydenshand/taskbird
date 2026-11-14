@@ -173,7 +173,7 @@ def make_schedule(schedule, tz: str | None = None) -> Schedule | None:
     if tz is not None:
         try:
             zone = ZoneInfo(tz)
-        except ZoneInfoNotFoundError, ValueError:
+        except (ZoneInfoNotFoundError, ValueError):
             raise ValueError(f"Unknown time zone {tz!r}.") from None
     if schedule is None:
         if tz is not None:

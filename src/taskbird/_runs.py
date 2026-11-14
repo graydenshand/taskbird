@@ -4,7 +4,12 @@ A TaskRun is both the queue message and the run history record, so every
 backend has to serialize it - even the local one.
 """
 
+from __future__ import annotations
+
 import json
+import os
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -25,6 +30,43 @@ TERMINAL = frozenset({Status.SUCCEEDED, Status.FAILED, Status.CANCELLED})
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+_uuid7_lock = threading.Lock()
+_uuid7_last_ms = 0
+_uuid7_last_counter = 0
+
+
+def uuid7() -> uuid.UUID:
+    """A version 7 UUID (RFC 9562), as `uuid.uuid7()` makes on Python 3.14+.
+
+    48 bits of millisecond timestamp, then a 42-bit counter and 32 random bits.
+    The counter starts at a random value each millisecond and counts up within
+    one, so ids sort by creation time even when made in the same millisecond.
+    """
+    global _uuid7_last_ms, _uuid7_last_counter
+    with _uuid7_lock:
+        ms = time.time_ns() // 1_000_000
+        if ms > _uuid7_last_ms:
+            counter = int.from_bytes(os.urandom(6), "big") >> 7  # 41 bits, so it has room to count up
+        else:
+            # Same millisecond, or the clock went back: keep counting from the last id
+            ms = _uuid7_last_ms
+            counter = _uuid7_last_counter + 1
+            if counter >= 1 << 42:
+                ms += 1
+                counter = int.from_bytes(os.urandom(6), "big") >> 7
+        _uuid7_last_ms, _uuid7_last_counter = ms, counter
+    tail = int.from_bytes(os.urandom(4), "big")
+    value = (
+        (ms & 0xFFFF_FFFF_FFFF) << 80
+        | 0x7 << 76
+        | (counter >> 30) << 64
+        | 0b10 << 62
+        | (counter & 0x3FFF_FFFF) << 32
+        | tail
+    )
+    return uuid.UUID(int=value)
 
 
 def run_id_floor(t: datetime) -> str:
@@ -90,7 +132,7 @@ class TaskRun:
     ) -> TaskRun:
         """A freshly queued run. uuid7 ids sort by creation time."""
         return cls(
-            run_id=str(uuid.uuid7()),
+            run_id=str(uuid7()),
             pool=pool,
             task=task,
             status=Status.QUEUED,

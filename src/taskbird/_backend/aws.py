@@ -31,6 +31,8 @@ Inside a deployed container none of these apply: the container's own role and
 region are the deployment's.
 """
 
+from __future__ import annotations
+
 import base64
 import json
 import math

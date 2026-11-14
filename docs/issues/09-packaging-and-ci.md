@@ -8,7 +8,7 @@
 
 - `license` (SPDX expression, e.g. `license = "MIT"` or `"Apache-2.0"`) and a `LICENSE` file at the root
 - `authors`
-- `classifiers` (Python versions from 06, "Development Status :: 3 - Alpha", OS, topic)
+- `classifiers` (Python 3.11 to 3.14, "Development Status :: 3 - Alpha", OS, topic)
 - `keywords`
 - `[project.urls]`: Homepage, Repository, Issues, Changelog
 - A better `description` than "Lightweight python orchestration", one that matches the README's pitch
@@ -25,7 +25,7 @@ it actually needs, so it doesn't conflict with their other pins.
 
 ## CI (GitHub Actions)
 
-- On push and PR: `ruff check`, `ruff format --check`, `pytest`, across the supported Python versions (06).
+- On push and PR: `ruff check`, `ruff format --check`, `pytest`, across Python 3.11, 3.12, 3.13 and 3.14 (the floor is `requires-python`).
 - Tests that need AWS (if any) should be skipped or mocked in CI.
 - On a tag: build with `uv build` and publish to PyPI with trusted publishing (no API token stored).
 

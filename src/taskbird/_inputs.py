@@ -5,6 +5,8 @@ must be JSON and small. Larger data should be passed by reference, such as a
 path or a bucket key.
 """
 
+from __future__ import annotations
+
 import inspect
 import json
 from typing import TYPE_CHECKING

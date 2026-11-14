@@ -4,6 +4,8 @@ Set per thread, like log capture, so several workers can run tasks in one
 process. Threads a task starts itself have no current run.
 """
 
+from __future__ import annotations
+
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass

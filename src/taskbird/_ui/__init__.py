@@ -22,6 +22,8 @@ Attachments are always served as downloads, never rendered: an HTML file a
 task attached would otherwise run as a page on this server's origin.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import shutil
@@ -278,7 +280,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 self.end_headers()
                 try:
                     shutil.copyfileobj(data, self.wfile)
-                except BrokenPipeError, ConnectionResetError:
+                except (BrokenPipeError, ConnectionResetError):
                     pass  # the download was cancelled
 
         def _trusted(self) -> bool:
@@ -349,7 +351,7 @@ def make_handler(app: App, allowed_hosts: set[str]):
                 action()
             except InputError as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-            except ValueError, KeyError, TypeError:
+            except (ValueError, KeyError, TypeError):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": bad_request})
             except LookupError as e:
                 self._json(HTTPStatus.NOT_FOUND, {"error": str(e)})
