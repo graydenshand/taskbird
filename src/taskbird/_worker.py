@@ -226,7 +226,7 @@ class Worker:
             self.run_store.update(run.run_id, lambda r: None if r.settled else replace(r, settled=True))
         elif run.status is Status.FAILED:
             # Settled, the run leaves the open runs index a moment before its retry joins it,
-            # so a scheduler tick in between can queue a run capacity_policy="skip" would have
+            # so a scheduler tick in between can queue a run on_max_active="skip" would have
             # skipped. It still waits for a slot, so it never runs past max_active
             run, claimed = self.run_store.update(
                 run.run_id,

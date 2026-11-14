@@ -160,7 +160,7 @@ class Scheduler:
     def tick(self, now: datetime | None = None) -> list[TaskRun]:
         """Enqueue every run that came due since the previous tick.
 
-        Returns the runs it queued. A run whose task has `capacity_policy="skip"` and
+        Returns the runs it queued. A run whose task has `on_max_active="skip"` and
         `max_active` unfinished runs already isn't queued or recorded; the scheduler
         only prints that it skipped it.
         """
@@ -173,7 +173,7 @@ class Scheduler:
                 scheduled_for = due_at(task, self.last_tick, now)
                 if scheduled_for is None:
                     continue
-                if task.max_active is not None and task.capacity_policy == "skip":
+                if task.max_active is not None and task.on_max_active == "skip":
                     unfinished = unfinished_runs(store, pool.pool_name, task.name, now)
                     if len(unfinished) >= task.max_active:
                         ids = ", ".join(run.run_id for run in unfinished)

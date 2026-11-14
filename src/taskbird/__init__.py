@@ -74,9 +74,9 @@ CAPACITY_POLICIES = ("skip", "queue")
 """What a scheduled run does when it comes due while its task is at `max_active`. See `Pool.task()`."""
 
 
-def _check_capacity_policy(policy):
+def _check_on_max_active(policy):
     if policy not in CAPACITY_POLICIES:
-        raise ValueError(f"capacity_policy must be one of {', '.join(map(repr, CAPACITY_POLICIES))}, got {policy!r}.")
+        raise ValueError(f"on_max_active must be one of {', '.join(map(repr, CAPACITY_POLICIES))}, got {policy!r}.")
     return policy
 
 
@@ -135,7 +135,7 @@ class Task:
         retries: Retries = Retries(),
         timeout: timedelta | None = DEFAULT_TIMEOUT,
         max_active: int | None = None,
-        capacity_policy: str = "skip",
+        on_max_active: str = "skip",
     ):
         # run_after is the upstream task's function: each time a run of it
         # succeeds, a run of this task is queued. upstream is its Task.
@@ -154,7 +154,7 @@ class Task:
         # How many of its runs may run at once; None for no limit
         self.max_active = max_active
         # What a scheduled run does when the task is at max_active: "skip" or "queue"
-        self.capacity_policy = capacity_policy
+        self.on_max_active = on_max_active
 
     @property
     def qualified_name(self) -> str:
@@ -246,7 +246,7 @@ class Pool:
         retry_backoff: float | None = None,
         timeout=...,
         max_active=...,
-        capacity_policy: str | None = None,
+        on_max_active: str | None = None,
     ):
         """A decorator to define a task.
 
@@ -267,7 +267,7 @@ class Pool:
         - max_active: how many runs of this task may run at once, however they were
           queued; more wait in the queue until one finishes. 1 by default for tasks with a
           `schedule` or `run_after`, and None (no limit, beyond the pool's workers) for the rest
-        - capacity_policy: what a scheduled run does when it comes due while the task already
+        - on_max_active: what a scheduled run does when it comes due while the task already
           has `max_active` runs queued, running or waiting to be retried:
           - "skip" (the default): it isn't queued, and the next time it's due is tried instead
           - "queue": it's queued, and waits its turn
@@ -282,12 +282,12 @@ class Pool:
         if max_active is ...:
             max_active = 1 if parsed is not None or run_after is not None else None
         _check_max_active(max_active)
-        if capacity_policy is not None:
+        if on_max_active is not None:
             if parsed is None:
-                raise ValueError("capacity_policy only applies to scheduled runs, so it needs a schedule.")
+                raise ValueError("on_max_active only applies to scheduled runs, so it needs a schedule.")
             if max_active is None:
-                raise ValueError("capacity_policy only applies with a max_active limit; this task has none.")
-        capacity_policy = _check_capacity_policy(capacity_policy or "skip")
+                raise ValueError("on_max_active only applies with a max_active limit; this task has none.")
+        on_max_active = _check_on_max_active(on_max_active or "skip")
 
         def decorator(func):
             # Queue messages reference tasks by name, so names must be unique per pool
@@ -318,7 +318,7 @@ class Pool:
                     retries=retry_settings,
                     timeout=timeout,
                     max_active=max_active,
-                    capacity_policy=capacity_policy,
+                    on_max_active=on_max_active,
                 )
             )
             return func

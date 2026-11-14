@@ -1,4 +1,4 @@
-"""max_active= and capacity_policy=: how many runs of a task may run at once, and what scheduled runs do beyond that."""
+"""max_active= and on_max_active=: how many runs of a task may run at once, and what scheduled runs do beyond that."""
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -65,13 +65,13 @@ def test_defaults():
     @pool.task()
     def manual(): ...
 
-    assert [(t.max_active, t.capacity_policy) for t in pool.tasks] == [(1, "skip"), (1, "skip"), (None, "skip")]
+    assert [(t.max_active, t.on_max_active) for t in pool.tasks] == [(1, "skip"), (1, "skip"), (None, "skip")]
 
 
 def test_settings_are_checked():
     pool = taskbird.Pool("etl")
 
-    @pool.task(schedule=HOUR, max_active=3, capacity_policy="queue")
+    @pool.task(schedule=HOUR, max_active=3, on_max_active="queue")
     def sync(): ...
 
     @pool.task(schedule=HOUR, max_active=None)
@@ -80,21 +80,21 @@ def test_settings_are_checked():
     @pool.task(max_active=4)
     def transcribe(video_id: str): ...
 
-    assert (pool.get_task("sync").max_active, pool.get_task("sync").capacity_policy) == (3, "queue")
+    assert (pool.get_task("sync").max_active, pool.get_task("sync").on_max_active) == (3, "queue")
     assert pool.get_task("poll").max_active is None
     assert pool.get_task("transcribe").max_active == 4
-    with pytest.raises(ValueError, match="capacity_policy must be one of"):
-        pool.task(schedule=HOUR, capacity_policy="allow")
+    with pytest.raises(ValueError, match="on_max_active must be one of"):
+        pool.task(schedule=HOUR, on_max_active="allow")
     with pytest.raises(ValueError, match="needs a schedule"):
-        pool.task(max_active=1, capacity_policy="skip")
+        pool.task(max_active=1, on_max_active="skip")
     with pytest.raises(ValueError, match="only applies with a max_active limit"):
-        pool.task(schedule=HOUR, max_active=None, capacity_policy="queue")
+        pool.task(schedule=HOUR, max_active=None, on_max_active="queue")
     for bad in (0, -1, 1.5, True, "2"):
         with pytest.raises(ValueError, match="max_active must be"):
             pool.task(max_active=bad)
 
 
-# capacity_policy="skip": the scheduler doesn't queue runs past max_active
+# on_max_active="skip": the scheduler doesn't queue runs past max_active
 
 
 def test_skip_is_the_default_and_records_nothing(pools, backend, ticks, drain, all_runs, capsys):
@@ -207,7 +207,7 @@ def test_a_run_waits_for_a_slot(pools, backend, ticks):
     pool = taskbird.Pool("etl", max_workers=2)
     ran = []
 
-    @pool.task(schedule=HOUR, capacity_policy="queue")
+    @pool.task(schedule=HOUR, on_max_active="queue")
     def sync():
         ran.append(True)
 
@@ -234,7 +234,7 @@ def test_queue_runs_a_backlog_one_at_a_time(pools, backend, ticks, drain):
     pool = taskbird.Pool("etl")
     ran = []
 
-    @pool.task(schedule=HOUR, capacity_policy="queue")
+    @pool.task(schedule=HOUR, on_max_active="queue")
     def sync():
         ran.append(True)
 

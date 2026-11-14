@@ -83,7 +83,7 @@ def poll_inbox(): ...
 
 
 # Every hour gets a run, one at a time, even if they fall behind
-@etl.task(schedule="@hourly", capacity_policy="queue")
+@etl.task(schedule="@hourly", on_max_active="queue")
 def append_events(): ...
 
 
@@ -96,7 +96,7 @@ def transcribe(video_id: str): ...
   run past the limit waits in the queue until one finishes. 1 by default for tasks with a
   `schedule` or `run_after`, and `None` (no limit, beyond the pool's `max_workers`) for
   tasks you only queue yourself. `None` lets scheduled runs overlap.
-- `capacity_policy`: what a scheduled run does when it comes due while the task already
+- `on_max_active`: what a scheduled run does when it comes due while the task already
   has `max_active` runs queued, running or waiting to be retried. `"skip"` (the default)
   doesn't queue it. `"queue"` queues it to wait its turn, so every scheduled time gets a run.
 
