@@ -4,75 +4,92 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>taskbird</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 13 1.5 9.5 2.5 16Z' fill='%235b4cdb' opacity='.7'/><circle cx='11' cy='13' r='7' fill='%235b4cdb'/><path d='M6.5 13.5c2.5 3 6 3.2 8.5 1-3 .2-5.6-.3-8.5-1Z' fill='#fff' opacity='.35'/><path d='M17.4 10.2 22 11.6l-4.6 1.4Z' fill='%23f5a524'/><circle cx='14.3' cy='10.6' r='1.15' fill='%23fff'/></svg>">
 <style>
+  /* Warm paper by day, night-sky ink by night; the accent is indigo-bunting violet, and running runs share it */
   :root {
-    --bg: #fafafa; --panel: #ffffff; --fg: #1c1c1e; --muted: #6b6b73; --border: #e4e4e7;
-    --hover: #f4f4f5; --accent: #2f6fde;
-    --ok: #1f8a4c; --fail: #c93636; --run: #2f6fde; --queued: #8a8a93;
+    --bg: #fbf9f6; --panel: #ffffff; --fg: #1f1d2b; --muted: #6e6a7c; --border: #ebe6df;
+    --hover: #f4f0ea; --accent: #5b4cdb; --beak: #f5a524;
+    --ok: #1e8a5a; --fail: #d23f3f; --run: #5b4cdb; --queued: #9a94a6;
+    --shadow: 0 1px 2px rgb(40 30 80 / .06);
     --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --round: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #111113; --panel: #18181b; --fg: #ececee; --muted: #9a9aa3; --border: #2a2a2f;
-      --hover: #222227; --accent: #6b9cf0;
-      --ok: #4cc27f; --fail: #f0706b; --run: #6b9cf0; --queued: #8a8a93;
+      --bg: #15131f; --panel: #1d1a2a; --fg: #eeeaf6; --muted: #a29cb5; --border: #2e2a40;
+      --hover: #26223a; --accent: #9d8cff;
+      --ok: #4fcf8e; --fail: #ff7b72; --run: #9d8cff; --queued: #8f89a3;
+      --shadow: none;
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
-  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: var(--bg); }
+  .brand { display: flex; align-items: center; gap: 8px; font: 700 17px var(--round); letter-spacing: -.01em; }
+  .brand svg { width: 26px; height: 26px; }
+  .crumb { color: var(--border); font-size: 18px; }
+  header h1 { font-family: var(--mono); font-size: 14px; margin: 0; font-weight: 500; }
   .badge { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
   .spacer { flex: 1; }
   #status { font-size: 12px; color: var(--muted); }
   #status.error { color: var(--fail); }
-  select, button, input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  select, button, input { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 3px 8px; cursor: pointer; }
   button:hover { background: var(--hover); }
   button:disabled { opacity: .5; cursor: default; }
-  main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 53px); }
-  aside { border-right: 1px solid var(--border); padding: 16px; overflow: auto; }
+  main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 57px); }
+  aside { padding: 16px; overflow: auto; }
   section { padding: 16px 20px; overflow: auto; }
-  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .02em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
   .pool { margin-bottom: 18px; }
-  .pool-head { display: flex; align-items: center; gap: 8px; padding: 2px 8px; margin: 0 0 6px; border-radius: 6px; cursor: pointer; }
+  .pool-head { display: flex; align-items: center; gap: 8px; padding: 2px 8px; margin: 0 0 6px; border-radius: 10px; cursor: pointer; }
   .pool-head:hover { background: var(--hover); }
-  .pool-head.selected { background: var(--hover); outline: 1px solid var(--border); }
-  .pool-head h2 { margin: 0; }
+  .pool-head.selected, .task.selected { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  /* Pool names are the app's identifiers, so shown as written */
+  .pool-head h2 { margin: 0; text-transform: none; letter-spacing: 0; font: 600 14px var(--round); color: var(--fg); }
   .pool-meta { font-size: 12px; color: var(--muted); margin: -2px 8px 6px; }
-  .pool-status { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .pool-status a { color: var(--muted); }
-  .pool-status .dot { width: 6px; height: 6px; }
+  .pool-status { display: flex; align-items: baseline; gap: 6px; }
+  .pool-status a { color: var(--muted); white-space: nowrap; }
+  .pool-status .dot { width: 6px; height: 6px; transform: translateY(-1px); }
   .tag { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px dashed var(--border); border-radius: 999px; padding: 0 7px; font-family: system-ui, sans-serif; text-transform: none; letter-spacing: 0; }
   .task.deleted .name { color: var(--muted); }
   td .tag { margin-left: 8px; }
-  .task { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+  .task { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 10px; cursor: pointer; }
   .task:hover { background: var(--hover); }
-  .task.selected { background: var(--hover); outline: 1px solid var(--border); }
   .task .name { font-family: var(--mono); font-size: 13px; }
   .task .sched { font-size: 12px; color: var(--muted); }
-  .task button { margin-left: auto; font-size: 12px; padding: 1px 8px; }
+  .task button { margin-left: auto; font-size: 12px; padding: 1px 10px; border-radius: 999px; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+  .task button:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--border); }
   .dot.succeeded { background: var(--ok); } .dot.failed { background: var(--fail); }
   .dot.running { background: var(--run); animation: pulse 1.2s infinite; } .dot.queued { background: var(--queued); }
   .dot.cancelled { background: none; border: 1.5px solid var(--queued); }
   @keyframes pulse { 50% { opacity: .35; } }
   .stats { display: flex; gap: 10px; margin-bottom: 16px; }
-  .stat { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; cursor: pointer; }
-  .stat.active { border-color: var(--accent); }
+  .stat { flex: 1; background: var(--panel); border: 1px solid transparent; border-radius: 14px; box-shadow: var(--shadow); padding: 10px 14px; cursor: pointer; }
+  .stat.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .stat.static { cursor: default; }
   .stat .label { font-size: 12px; color: var(--muted); }
-  .stat .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .value { font: 700 26px var(--round); font-variant-numeric: tabular-nums; }
   .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
   .chip { background: var(--hover); border-radius: 999px; padding: 1px 4px 1px 10px; color: var(--fg); font-family: var(--mono); font-size: 12px; }
   .chip button { border: 0; background: none; padding: 0 4px; }
   #find { cursor: text; font-family: var(--mono); font-size: 12px; width: 22ch; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+  th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  tbody tr:last-child > td { border-bottom: 0; }
   th { font-size: 12px; color: var(--muted); font-weight: 500; }
   td { font-variant-numeric: tabular-nums; }
   tbody tr.run { cursor: pointer; }
   tbody tr.run:hover { background: var(--hover); }
   .status { display: inline-flex; align-items: center; gap: 6px; }
+  /* Successes stay quiet so the runs that need a look stand out */
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 1px 10px 1px 8px; border-radius: 999px; font-size: 12.5px; font-weight: 500;
+    background: color-mix(in srgb, var(--c) 13%, transparent); color: color-mix(in srgb, var(--c) 80%, var(--fg)); }
+  .pill.running { --c: var(--run); } .pill.failed { --c: var(--fail); } .pill.queued, .pill.cancelled { --c: var(--queued); }
+  .pill.succeeded { padding-left: 0; background: none; color: var(--muted); font-weight: 400; }
+  tr.run.failed > td { background: color-mix(in srgb, var(--fail) 6%, transparent); }
+  tr.run.failed > td:first-child { box-shadow: inset 3px 0 var(--fail); }
   .mono { font-family: var(--mono); font-size: 13px; }
   .muted { color: var(--muted); }
   tr.detail td { white-space: normal; background: var(--bg); }
@@ -85,7 +102,7 @@
   ul.files { list-style: none; margin: 4px 0 0; padding: 0; font-size: 13px; }
   ul.files li { display: flex; gap: 10px; align-items: baseline; padding: 2px 0; }
   ul.files a { font-family: var(--mono); font-size: 12px; color: var(--fg); }
-  .deploy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
+  .deploy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border-radius: 14px; box-shadow: var(--shadow); padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }
   .deploy[hidden] { display: none; }  /* display: flex would otherwise override hidden */
   .deploy .name { font-family: var(--mono); font-weight: 600; }
   .deploy .sep { color: var(--border); }
@@ -95,9 +112,9 @@
   .empty { padding: 40px; text-align: center; color: var(--muted); }
   #vars { border-top: 1px solid var(--border); padding-top: 14px; }
   #vars h2 { padding: 0 8px; }
-  .var { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; }
+  .var { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 10px; }
   .var:hover { background: var(--hover); }
-  .var > div { min-width: 0; }
+  .var > div { flex: 1; min-width: 0; }
   .var .name { font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
   .var .value { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .var .value.secret { font-family: inherit; font-style: italic; }
@@ -109,7 +126,7 @@
   form.var-form input[name=name] { font-family: var(--mono); font-size: 13px; }
   form.var-form .row { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
   form.var-form label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
-  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; width: min(480px, calc(100vw - 32px)); }
+  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 14px; padding: 16px; width: min(480px, calc(100vw - 32px)); }
   dialog::backdrop { background: rgb(0 0 0 / .3); }
   dialog h2 { margin: 0 0 4px; font-size: 15px; font-family: var(--mono); }
   dialog p { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
@@ -125,6 +142,8 @@
 </head>
 <body>
 <header>
+  <span class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 13 1.5 9.5 2.5 16Z" fill="var(--accent)" opacity=".7"/><circle cx="11" cy="13" r="7" fill="var(--accent)"/><path d="M6.5 13.5c2.5 3 6 3.2 8.5 1-3 .2-5.6-.3-8.5-1Z" fill="#fff" opacity=".35"/><path d="M17.4 10.2 22 11.6l-4.6 1.4Z" fill="var(--beak)"/><circle cx="14.3" cy="10.6" r="1.15" fill="var(--panel)"/></svg>taskbird</span>
+  <span class="crumb">/</span>
   <h1 id="project"></h1>
   <select id="env" title="Environment"></select>
   <span class="spacer"></span>
@@ -210,11 +229,14 @@ function fmtAgo(iso) {
   if (s < 60) return "just now";
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return new Date(iso).toLocaleString();
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 /** An estimated cost in USD: cents for most, fractions of a cent for short runs. */
 const fmtCost = (usd) => (usd === null || usd === undefined ? "—" : usd > 0 && usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
+
+const capitalize = (s) => s[0].toUpperCase() + s.slice(1);
 
 const span = (a, b) => (a && b ? new Date(b) - new Date(a) : null);
 
@@ -269,7 +291,7 @@ function poolStatusLine(name) {
   const busy = s.workers > 0 || s.in_progress > 0;
   return el("div", { class: "pool-meta pool-status", title: "Right now; queue counts are approximate in the cloud" },
     el("span", { class: `dot ${busy ? "running" : ""}` }),
-    parts.join(" · "),
+    el("span", {}, parts.join(" · ")),
     s.metrics_url ? el("a", { href: s.metrics_url, target: "_blank", rel: "noopener", title: "Worker and queue history in the AWS console" }, "metrics ↗") : null);
 }
 
@@ -611,7 +633,7 @@ function renderRuns() {
       : notDeployed() ? `Nothing is deployed to ${state.env} yet.`
       : findingOne() ? state.findError ?? "Looking up run…"
       : state.find ? `No runs in this window have "${state.find}" in their id. Paste a whole id to look further back.`
-      : "No runs in this window.";
+      : "All quiet. No runs in this window.";
     $("runs").replaceChildren(el("tr", {}, el("td", { colspan: 6, class: "empty" }, message)));
     return;
   }
@@ -629,8 +651,8 @@ function renderRuns() {
       }
       renderRuns();
     };
-    const tr = el("tr", { class: "run", onclick: toggle },
-      el("td", {}, el("span", { class: "status" }, el("span", { class: `dot ${run.status}` }), run.status)),
+    const tr = el("tr", { class: `run ${run.status}`, onclick: toggle },
+      el("td", {}, el("span", { class: `pill ${run.status}` }, el("span", { class: `dot ${run.status}` }), capitalize(run.status))),
       el("td", { class: "mono" }, run.task,
         (run.attempt ?? 1) > 1 ? el("span", { class: "tag", title: findingOne() ? `Retry of ${run.retry_of}` : "Tried this many times; the row shows the latest" },
           findingOne() ? `attempt ${run.attempt}` : `${run.attempt} attempts`) : null,
@@ -689,7 +711,7 @@ function renderDeployment() {
   fill(box, 
     el("span", { class: `dot ${dot}` }),
     el("span", { class: "name" }, d.name),
-    sep(), el("span", { class: "mono" }, d.status),
+    sep(), el("span", { title: d.status }, d.failed ? "Rolled back" : d.in_progress ? "Deploying" : "Deployed"),
     d.updated_at ? [sep(), el("span", { title: new Date(d.updated_at).toLocaleString() }, `deployed ${fmtAgo(d.updated_at)}`)] : null,
     digest ? [sep(), el("span", { class: "mono muted", title: d.image }, digest.slice(0, 19))] : null,
     d.current ? [sep(), el("span", { class: "muted" }, "matches local code")] : null,
