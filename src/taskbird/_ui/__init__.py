@@ -32,7 +32,7 @@ import threading
 import traceback
 import webbrowser
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -60,9 +60,19 @@ ATTACHMENTS_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments"
 ATTACHMENT_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/attachments/(?P<name>[^/]+)")
 CANCEL_PATH = re.compile(r"/api/runs/(?P<run_id>[0-9a-f-]{36})/cancel")
 VAR_PATH = re.compile(r"/api/vars/(?P<name>[^/]+)")
-DEFAULT_HOURS = 24
+DEFAULT_SINCE = timedelta(hours=24)
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
+
+
+def _parse_since(value: str | None) -> datetime:
+    """The `since` query parameter: an ISO 8601 time with an offset, e.g. from JS's toISOString(). A day ago by default."""
+    if value is None:
+        return utcnow() - DEFAULT_SINCE
+    when = datetime.fromisoformat(value)
+    if when.tzinfo is None:
+        raise ValueError("since needs a UTC offset")
+    return when
 
 
 class RunCache:
@@ -75,9 +85,9 @@ class RunCache:
         self._attachments: dict[str, list[Attachment]] = {}
         self._lock = threading.Lock()
 
-    def recent(self, since_hours: float, limit: int) -> list[TaskRun]:
-        """Up to `limit` runs created in the last `since_hours`, newest first."""
-        return find_runs(self.backend.run_store, utcnow() - timedelta(hours=since_hours), limit=limit, get=self.get)
+    def recent(self, since: datetime, limit: int) -> list[TaskRun]:
+        """Up to `limit` runs created at or after `since`, newest first."""
+        return find_runs(self.backend.run_store, since, limit=limit, get=self.get)
 
     def get(self, run_id: str) -> TaskRun | None:
         """One run by id, from the cache if it's finished."""
@@ -317,10 +327,10 @@ def make_handler(app: App, allowed_hosts: set[str]):
                     found = app.envs.runs(target).backend.pool_status(app.project.pools)
                     self._json(HTTPStatus.OK, {"pools": {name: _pool_status_json(s) for name, s in found.items()}})
                 elif url.path == "/api/runs":
-                    hours = float(query.get("hours", [DEFAULT_HOURS])[0])
+                    since = _parse_since(query.get("since", [None])[0])
                     limit = min(int(query.get("limit", [DEFAULT_LIMIT])[0]), MAX_LIMIT)
-                    runs = app.envs.runs(target).recent(hours, limit)
-                    self._json(HTTPStatus.OK, {"runs": [_run_json(run) for run in runs]})
+                    runs = app.envs.runs(target).recent(since, limit)
+                    self._json(HTTPStatus.OK, {"runs": [_run_json(run) for run in runs], "limit": limit})
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
             except ValueError:

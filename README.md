@@ -155,6 +155,10 @@ Under each pool, the UI shows what it's doing right now: its running workers (an
 stopping), and its queued and in progress runs. Locally, only the queue is counted. For a deployed pool, the
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
 
+The time window picks how far back to list runs: a preset from the last hour to the last 30 days, or "Since…" a
+date and time. The page's URL keeps it, e.g. `?window=7d`, so a view can be bookmarked or shared. Up to 200 runs
+load at first; for a busy window, "Show more" loads more, up to 1,000.
+
 The "Find run id" box filters the list to runs whose id contains what you type. A whole id (or a pasted line
 containing one, such as a [failure alert](#failure-alerts)) finds that run from any time, not just the window shown,
 and opens it. `taskbird ui --run <run_id>` opens the UI on that run.

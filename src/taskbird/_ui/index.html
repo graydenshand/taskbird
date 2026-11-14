@@ -74,6 +74,9 @@
   .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
   .chip { background: var(--hover); border-radius: 999px; padding: 1px 4px 1px 10px; color: var(--fg); font-family: var(--mono); font-size: 12px; }
   .chip button { border: 0; background: none; padding: 0 4px; }
+  #since { cursor: text; }
+  .toolbar .more { margin-left: auto; }
+  .toolbar .more button { font-size: 12px; padding: 1px 10px; margin-left: 6px; }
   #find { cursor: text; font-family: var(--mono); font-size: 12px; width: 22ch; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
   th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -151,11 +154,15 @@
   <input id="find" type="search" placeholder="Find run id" spellcheck="false" autocomplete="off"
     title="Part of a run id filters this window's runs; a whole id finds that run from any time">
   <select id="window" title="Time window">
-    <option value="1">Last hour</option>
-    <option value="6">Last 6 hours</option>
-    <option value="24" selected>Last 24 hours</option>
-    <option value="168">Last 7 days</option>
+    <option value="1h">Last hour</option>
+    <option value="6h">Last 6 hours</option>
+    <option value="24h" selected>Last 24 hours</option>
+    <option value="3d">Last 3 days</option>
+    <option value="7d">Last 7 days</option>
+    <option value="30d">Last 30 days</option>
+    <option value="since">Since…</option>
   </select>
+  <input id="since" type="datetime-local" hidden title="Runs queued since this time, in your time zone">
 </header>
 <main>
   <aside><div id="pools"></div><div id="vars"></div></aside>
@@ -181,12 +188,14 @@ const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 // find: the run id filter, lowercase; part of an id filters the window's runs, a whole id looks the run up
 // found / findError: the run a whole id found, from any time, or why it wasn't
 // openFound: a whole id to expand once it's found
+// limit: how many of the window's runs to load, newest first; limited: whether the window has more than that
 // open: the rows expanded, by row key (see rows()); attempt: row key -> the attempt shown in its detail, if not the latest
 const state = {
   project: null, env: null, deployment: null, runs: [], poolStatus: {}, status: null, pool: null, task: null,
   open: new Set(), attempt: new Map(), logs: new Map(), files: new Map(), vars: null, varsError: null,
-  find: "", found: null, findError: null, openFound: null,
+  find: "", found: null, findError: null, openFound: null, limit: 200, limited: false,
 };
+const MAX_LIMIT = 1000;  // as the server caps it
 const RUN_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
 const findingOne = () => RUN_ID.test(state.find);
 const DEPLOY_POLL_MS = 30000;
@@ -196,6 +205,35 @@ const withEnv = (path) => `${path}${path.includes("?") ? "&" : "?"}target=${enco
 // (or that can't be reached right now)
 const notDeployed = () => state.deployment?.cloud && !state.deployment.deployed;
 const $ = (id) => document.getElementById(id);
+
+const WINDOW_UNIT_MS = { h: 3600e3, d: 86400e3 };
+/** A Date as a datetime-local input's value: local time, to the minute. */
+const localInput = (d) => new Date(d - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+
+/** When the time window starts: a preset's span before now, or the time picked (null if none is). */
+function windowStart() {
+  const value = $("window").value;
+  if (value === "since") {
+    const picked = new Date($("since").value);  // without an offset, read as local time
+    return isNaN(picked) ? null : picked;
+  }
+  const [, n, unit] = value.match(/^(\d+)([hd])$/);
+  return new Date(Date.now() - n * WINDOW_UNIT_MS[unit]);
+}
+
+/** Show the window picked, keep it in the URL, and load its runs. `since` is a datetime-local value. */
+function setWindow(value, since = null) {
+  const custom = value === "since";
+  // Picking "Since…" starts from where the window was, so there's always a time to adjust
+  if (custom && !since && !$("since").value) since = localInput(windowStart() ?? new Date(Date.now() - 86400e3));
+  $("window").value = value;
+  if (since) $("since").value = since;
+  $("since").hidden = !custom;
+  const url = new URL(location);
+  url.searchParams.set("window", custom ? $("since").value : value);
+  history.replaceState(null, "", url);
+  state.limit = 200;
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -504,7 +542,10 @@ function renderToolbar() {
   if (state.task) chips.push(el("span", { class: "chip" }, state.task, taskDeleted(...splitTaskKey(state.task)) ? " (deleted)" : "", el("button", { title: "Clear", onclick: () => { state.task = null; render(); } }, "×")));
   if (state.status) chips.push(el("span", { class: "chip" }, state.status, el("button", { title: "Clear", onclick: () => { state.status = null; render(); } }, "×")));
   if (state.find) chips.push(el("span", { class: "chip" }, `run ${state.find}`, el("button", { title: "Clear", onclick: () => setFind("") }, "×")));
-  $("toolbar").replaceChildren(...(chips.length ? ["Filtered by", ...chips] : []));
+  // A long window can hold more runs than are loaded, and the counts above only cover those
+  const more = state.limited && !findingOne() ? el("span", { class: "more" }, `Showing the newest ${state.limit} runs`,
+    state.limit < MAX_LIMIT ? el("button", { onclick: (e) => { e.target.disabled = true; state.limit = Math.min(state.limit + 200, MAX_LIMIT); refresh(); } }, "Show more") : null) : null;
+  $("toolbar").replaceChildren(...(chips.length ? ["Filtered by", ...chips] : []), ...(more ? [more] : []));
 }
 
 /** The run that retried each failed run, by the failed run's id, among the runs loaded. */
@@ -744,14 +785,15 @@ async function refresh() {
   try {
     let runs = [], pools = {};
     if (!notDeployed()) {
+      const since = windowStart();
       // Pool status is extra: if it can't be read, still show the runs
       [{ runs }, { pools }] = await Promise.all([
-        api(withEnv(`/api/runs?hours=${$("window").value}`)),
+        api(withEnv(`/api/runs?limit=${state.limit}${since ? `&since=${since.toISOString()}` : ""}`)),
         api(withEnv("/api/pools")).catch(() => ({ pools: {} })),
       ]);
     }
     if (env !== state.env) return;  // switched while this was loading
-    Object.assign(state, { runs, poolStatus: pools });
+    Object.assign(state, { runs, poolStatus: pools, limited: runs.length >= state.limit });
     await findRun();  // again each time, so the found run's status stays current
     await loadOpenLogs();
     render();
@@ -866,12 +908,17 @@ async function main() {
   const names = state.project.targets.map((t) => t.name);
   $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   $("env").addEventListener("change", (e) => switchEnv(e.target.value));
-  $("window").addEventListener("change", refresh);
+  $("window").addEventListener("change", (e) => { setWindow(e.target.value); refresh(); });
+  $("since").addEventListener("change", (e) => { if (e.target.value) { setWindow("since", e.target.value); refresh(); } });
   $("find").addEventListener("input", (e) => setFind(e.target.value, { typed: true }));
   const params = new URL(location).searchParams;
   // e.g. from `taskbird ui --run <id>`; looked up once the environment is chosen
   state.find = (params.get("run") ?? "").trim().toLowerCase();
   $("find").value = state.find;
+  // A preset such as 7d, or a time to show runs since
+  const windowParam = params.get("window") ?? "";
+  if ([...$("window").options].some((o) => o.value === windowParam && o.value !== "since")) setWindow(windowParam);
+  else if (!isNaN(new Date(windowParam)) && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(windowParam)) setWindow("since", windowParam);
   const requested = params.get("env");
   await switchEnv(names.includes(requested) ? requested : state.project.target);
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);

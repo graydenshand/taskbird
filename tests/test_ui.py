@@ -1,7 +1,10 @@
 import json
+from datetime import timedelta
+from urllib.parse import quote
 
 import taskbird
 from taskbird import Status
+from taskbird._runs import run_id_time
 from taskbird._scheduler import enqueue
 from taskbird._worker import Worker
 
@@ -47,3 +50,26 @@ def test_ui_cancels_a_queued_run(pools, backend, ui):
     response, body = ui(f"/api/runs/{run.run_id}/cancel", "POST", {})
     assert response.status == 409
     assert json.loads(body)["error"] == "It has already finished (cancelled)."
+
+
+def test_ui_lists_runs_since_a_time(pools, backend, ui):
+    pool = taskbird.Pool("etl")
+
+    @pool.task()
+    def ingest(): ...
+
+    run = enqueue(backend, pool, "ingest")
+    queued = run_id_time(run.run_id)
+
+    response, body = ui(f"/api/runs?since={quote((queued - timedelta(minutes=1)).isoformat())}")
+    assert response.status == 200
+    assert [r["run_id"] for r in json.loads(body)["runs"]] == [run.run_id]
+
+    response, body = ui(f"/api/runs?since={quote((queued + timedelta(minutes=1)).isoformat())}")
+    assert json.loads(body)["runs"] == []
+
+    # The browser sends UTC with a Z; a time without an offset is ambiguous
+    response, _ = ui("/api/runs?since=2026-11-01T09:00:00.000Z")
+    assert response.status == 200
+    response, _ = ui("/api/runs?since=2026-11-01T09:00")
+    assert response.status == 400
