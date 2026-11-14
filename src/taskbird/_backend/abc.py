@@ -179,8 +179,8 @@ class RunStore(ABC):
         """A file attached to a run, open for reading; None if there isn't one. The caller closes it."""
 
     @abstractmethod
-    def list_ids(self, since: datetime) -> list[str]:
-        """Ids of runs created at or after `since`, oldest first.
+    def list_ids(self, since: datetime, until: datetime | None = None) -> list[str]:
+        """Ids of runs created at or after `since` (and before `until`, if given), oldest first.
 
         Only ids, because listing is cheap and fetching every record isn't:
         callers fetch the ones they need, and can cache finished runs.

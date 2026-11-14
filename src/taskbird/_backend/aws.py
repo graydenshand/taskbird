@@ -344,17 +344,22 @@ class S3RunStore(RunStore):
             return None
         return response["Body"]
 
-    def list_ids(self, since: datetime) -> list[str]:
+    def list_ids(self, since: datetime, until: datetime | None = None) -> list[str]:
         # Keys list in ascending order and run ids sort by creation time, so
-        # StartAfter skips straight to `since` instead of listing all history
+        # StartAfter skips straight to `since` instead of listing all history,
+        # and listing stops at `until` rather than going on to the present
         pages = self.s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=RUNS_PREFIX, StartAfter=RUNS_PREFIX + run_id_floor(since)
         )
-        return [
-            obj["Key"].removeprefix(RUNS_PREFIX).removesuffix(".json")
-            for page in pages
-            for obj in page.get("Contents", [])
-        ]
+        ceiling = None if until is None else run_id_floor(until)
+        ids = []
+        for page in pages:
+            for obj in page.get("Contents", []):
+                run_id = obj["Key"].removeprefix(RUNS_PREFIX).removesuffix(".json")
+                if ceiling is not None and run_id >= ceiling:
+                    return ids
+                ids.append(run_id)
+        return ids
 
 
 class SSMEnvStore(EnvStore):

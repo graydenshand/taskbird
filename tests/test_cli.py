@@ -283,6 +283,9 @@ def test_runs_lists_newest_first(project, tmp_path):
         (["--since", "1h"], [2, 1, 0]),
         (["--since", "2000-01-01"], [2, 1, 0]),
         (["--since", "2999-01-01T00:00:00+00:00"], []),
+        (["--since", "2000-01-01", "--until", "2999-01-01"], [2, 1, 0]),
+        (["--since", "2000-01-01", "--until", "2001-01-01"], []),
+        (["--until", "1h"], []),
     ],
 )
 def test_runs_filters(project, tmp_path, args, expected):
@@ -310,6 +313,7 @@ def test_runs_with_none(project):
     ("args", "error"),
     [
         (["--since", "yesterday"], "expected a duration such as 12h or 7d"),
+        (["--until", "tomorrow"], "Invalid value for '--until'"),
         (["--task", "missing"], "No task 'missing'."),
         (["--status", "exploded"], "'exploded' is not one of"),
         (["--limit", "0"], "0 is not in the range x>=1"),

@@ -74,7 +74,9 @@
   .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
   .chip { background: var(--hover); border-radius: 999px; padding: 1px 4px 1px 10px; color: var(--fg); font-family: var(--mono); font-size: 12px; }
   .chip button { border: 0; background: none; padding: 0 4px; }
-  #since { cursor: text; }
+  #range { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  #range[hidden] { display: none; }
+  #range input { cursor: text; }
   .toolbar .more { margin-left: auto; }
   .toolbar .more button { font-size: 12px; padding: 1px 10px; margin-left: 6px; }
   #find { cursor: text; font-family: var(--mono); font-size: 12px; width: 22ch; }
@@ -160,9 +162,13 @@
     <option value="3d">Last 3 days</option>
     <option value="7d">Last 7 days</option>
     <option value="30d">Last 30 days</option>
-    <option value="since">Since…</option>
+    <option value="custom">Custom…</option>
   </select>
-  <input id="since" type="datetime-local" hidden title="Runs queued since this time, in your time zone">
+  <span id="range" hidden>
+    <input id="since" type="datetime-local" title="Runs queued since this time, in your time zone" aria-label="From">
+    <span class="muted">to</span>
+    <input id="until" type="datetime-local" title="Runs queued before this time, in your time zone. Empty for now." aria-label="To">
+  </span>
 </header>
 <main>
   <aside><div id="pools"></div><div id="vars"></div></aside>
@@ -210,27 +216,33 @@ const WINDOW_UNIT_MS = { h: 3600e3, d: 86400e3 };
 /** A Date as a datetime-local input's value: local time, to the minute. */
 const localInput = (d) => new Date(d - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
 
-/** When the time window starts: a preset's span before now, or the time picked (null if none is). */
-function windowStart() {
-  const value = $("window").value;
-  if (value === "since") {
-    const picked = new Date($("since").value);  // without an offset, read as local time
-    return isNaN(picked) ? null : picked;
-  }
-  const [, n, unit] = value.match(/^(\d+)([hd])$/);
-  return new Date(Date.now() - n * WINDOW_UNIT_MS[unit]);
+/** A datetime-local input's time, or null if it's empty. Without an offset, it's read as local time. */
+function pickedTime(input) {
+  const picked = new Date(input.value);
+  return input.value && !isNaN(picked) ? picked : null;
 }
 
-/** Show the window picked, keep it in the URL, and load its runs. `since` is a datetime-local value. */
-function setWindow(value, since = null) {
-  const custom = value === "since";
-  // Picking "Since…" starts from where the window was, so there's always a time to adjust
-  if (custom && !since && !$("since").value) since = localInput(windowStart() ?? new Date(Date.now() - 86400e3));
+/** The time window: when it starts (null for the server's default) and ends (null for now). */
+function timeWindow() {
+  const value = $("window").value;
+  if (value === "custom") return { since: pickedTime($("since")), until: pickedTime($("until")) };
+  const [, n, unit] = value.match(/^(\d+)([hd])$/);
+  return { since: new Date(Date.now() - n * WINDOW_UNIT_MS[unit]), until: null };
+}
+
+/** Show the window picked and keep it in the URL. `since` and `until` are datetime-local values, for a custom one. */
+function setWindow(value, since = null, until = null) {
+  const custom = value === "custom";
+  // A custom window starts from where the window was, so there's always a time to adjust
+  if (custom && !since && !$("since").value) since = localInput(timeWindow().since ?? new Date(Date.now() - 86400e3));
   $("window").value = value;
   if (since) $("since").value = since;
-  $("since").hidden = !custom;
+  if (until !== null) $("until").value = until;
+  $("range").hidden = !custom;
   const url = new URL(location);
   url.searchParams.set("window", custom ? $("since").value : value);
+  if (custom && $("until").value) url.searchParams.set("until", $("until").value);
+  else url.searchParams.delete("until");
   history.replaceState(null, "", url);
   state.limit = 200;
 }
@@ -785,10 +797,11 @@ async function refresh() {
   try {
     let runs = [], pools = {};
     if (!notDeployed()) {
-      const since = windowStart();
+      const { since, until } = timeWindow();
+      const range = (since ? `&since=${since.toISOString()}` : "") + (until ? `&until=${until.toISOString()}` : "");
       // Pool status is extra: if it can't be read, still show the runs
       [{ runs }, { pools }] = await Promise.all([
-        api(withEnv(`/api/runs?limit=${state.limit}${since ? `&since=${since.toISOString()}` : ""}`)),
+        api(withEnv(`/api/runs?limit=${state.limit}${range}`)),
         api(withEnv("/api/pools")).catch(() => ({ pools: {} })),
       ]);
     }
@@ -909,16 +922,21 @@ async function main() {
   $("env").replaceChildren(...names.map((name) => el("option", { value: name }, name)));
   $("env").addEventListener("change", (e) => switchEnv(e.target.value));
   $("window").addEventListener("change", (e) => { setWindow(e.target.value); refresh(); });
-  $("since").addEventListener("change", (e) => { if (e.target.value) { setWindow("since", e.target.value); refresh(); } });
+  $("since").addEventListener("change", (e) => { if (e.target.value) { setWindow("custom", e.target.value); refresh(); } });
+  $("until").addEventListener("change", (e) => { setWindow("custom", null, e.target.value); refresh(); });
   $("find").addEventListener("input", (e) => setFind(e.target.value, { typed: true }));
   const params = new URL(location).searchParams;
   // e.g. from `taskbird ui --run <id>`; looked up once the environment is chosen
   state.find = (params.get("run") ?? "").trim().toLowerCase();
   $("find").value = state.find;
-  // A preset such as 7d, or a time to show runs since
+  // A preset such as 7d, or a time to show runs since, and optionally until
   const windowParam = params.get("window") ?? "";
-  if ([...$("window").options].some((o) => o.value === windowParam && o.value !== "since")) setWindow(windowParam);
-  else if (!isNaN(new Date(windowParam)) && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(windowParam)) setWindow("since", windowParam);
+  const LOCAL_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d$/;
+  if ([...$("window").options].some((o) => o.value === windowParam && o.value !== "custom")) setWindow(windowParam);
+  else if (LOCAL_TIME.test(windowParam) && !isNaN(new Date(windowParam))) {
+    const until = params.get("until") ?? "";
+    setWindow("custom", windowParam, LOCAL_TIME.test(until) && !isNaN(new Date(until)) ? until : "");
+  }
   const requested = params.get("env");
   await switchEnv(names.includes(requested) ? requested : state.project.target);
   setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);

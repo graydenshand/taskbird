@@ -261,10 +261,11 @@ class DirRunStore(RunStore):
         except FileNotFoundError:
             return None
 
-    def list_ids(self, since: datetime) -> list[str]:
+    def list_ids(self, since: datetime, until: datetime | None = None) -> list[str]:
         floor = run_id_floor(since)
+        ceiling = None if until is None else run_id_floor(until)
         ids = (path.stem for path in self.root.glob("*.json"))
-        return sorted(run_id for run_id in ids if run_id > floor)
+        return sorted(run_id for run_id in ids if run_id > floor and (ceiling is None or run_id < ceiling))
 
 
 class FileEnvStore(EnvStore):

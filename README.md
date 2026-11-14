@@ -155,8 +155,9 @@ Under each pool, the UI shows what it's doing right now: its running workers (an
 stopping), and its queued and in progress runs. Locally, only the queue is counted. For a deployed pool, the
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
 
-The time window picks how far back to list runs: a preset from the last hour to the last 30 days, or "Since…" a
-date and time. The page's URL keeps it, e.g. `?window=7d`, so a view can be bookmarked or shared. Up to 200 runs
+The time window picks which runs to list: a preset from the last hour to the last 30 days, or "Custom…" from a date
+and time to another (or to now, if left empty). The page's URL keeps it, e.g. `?window=7d`, so a view can be
+bookmarked or shared. Up to 200 runs
 load at first; for a busy window, "Show more" loads more, up to 1,000.
 
 The "Find run id" box filters the list to runs whose id contains what you type. A whole id (or a pasted line
@@ -259,8 +260,10 @@ if run.status is not taskbird.Status.SUCCEEDED:
 print(taskbird.get_log(run))  # what it printed, as saved so far
 
 # Recent runs, newest first: of a task (a task function, or "<pool>.<task>"), with a status, since a
-# datetime or for a timedelta back from now (a day by default), and at most `limit` (100 by default)
+# datetime or for a timedelta back from now (a day by default), until one (now by default), and at most
+# `limit` (100 by default)
 failed = taskbird.runs(ingest, status="failed", since=timedelta(days=7), limit=20)
+last_week = taskbird.runs(since=timedelta(days=14), until=timedelta(days=7), limit=None)
 ```
 
 `wait()` raises `TimeoutError` if the run is still going after `timeout` (seconds, or a timedelta; no limit by
@@ -536,11 +539,13 @@ taskbird ui --run <run_id>      # the UI, opened on one run
 ```
 
 `taskbird runs` lists the last day's runs, 20 at most. Narrow it down with `--task <pool>.<task>`, `--status`
-(repeatable), `--since` (a duration such as `12h` or `7d`, or a date or time such as `2026-11-01`) and `--limit`.
+(repeatable), `--since` (a duration such as `12h` or `7d`, or a date or time such as `2026-11-01`), `--until` (the
+same, for runs before then) and `--limit`.
 `--json` prints them as a JSON array instead of a table, and works with `runs show` too:
 
 ```sh
 taskbird --target prod runs --task etl.ingest --status failed --since 7d
+taskbird runs --since 2026-11-03T09:00 --until 2026-11-03T12:00   # what ran that morning
 taskbird runs --json | jq -r '.[] | select(.status == "failed") | .run_id'
 ```
 

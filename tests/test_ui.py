@@ -52,7 +52,7 @@ def test_ui_cancels_a_queued_run(pools, backend, ui):
     assert json.loads(body)["error"] == "It has already finished (cancelled)."
 
 
-def test_ui_lists_runs_since_a_time(pools, backend, ui):
+def test_ui_lists_runs_between_times(pools, backend, ui):
     pool = taskbird.Pool("etl")
 
     @pool.task()
@@ -67,6 +67,11 @@ def test_ui_lists_runs_since_a_time(pools, backend, ui):
 
     response, body = ui(f"/api/runs?since={quote((queued + timedelta(minutes=1)).isoformat())}")
     assert json.loads(body)["runs"] == []
+
+    response, body = ui(f"/api/runs?since=2026-01-01T00:00:00Z&until={quote(queued.isoformat())}")
+    assert json.loads(body)["runs"] == []
+    response, body = ui(f"/api/runs?until={quote((queued + timedelta(milliseconds=1)).isoformat())}")
+    assert [r["run_id"] for r in json.loads(body)["runs"]] == [run.run_id]
 
     # The browser sends UTC with a Z; a time without an offset is ambiguous
     response, _ = ui("/api/runs?since=2026-11-01T09:00:00.000Z")

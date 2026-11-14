@@ -65,13 +65,11 @@ DEFAULT_LIMIT = 200
 MAX_LIMIT = 1000
 
 
-def _parse_since(value: str | None) -> datetime:
-    """The `since` query parameter: an ISO 8601 time with an offset, e.g. from JS's toISOString(). A day ago by default."""
-    if value is None:
-        return utcnow() - DEFAULT_SINCE
+def _parse_time(value: str) -> datetime:
+    """A `since` or `until` query parameter: an ISO 8601 time with an offset, e.g. from JS's toISOString()."""
     when = datetime.fromisoformat(value)
     if when.tzinfo is None:
-        raise ValueError("since needs a UTC offset")
+        raise ValueError("Times need a UTC offset.")
     return when
 
 
@@ -85,9 +83,9 @@ class RunCache:
         self._attachments: dict[str, list[Attachment]] = {}
         self._lock = threading.Lock()
 
-    def recent(self, since: datetime, limit: int) -> list[TaskRun]:
-        """Up to `limit` runs created at or after `since`, newest first."""
-        return find_runs(self.backend.run_store, since, limit=limit, get=self.get)
+    def recent(self, since: datetime, until: datetime | None, limit: int) -> list[TaskRun]:
+        """Up to `limit` runs created at or after `since` and before `until`, if given, newest first."""
+        return find_runs(self.backend.run_store, since, until=until, limit=limit, get=self.get)
 
     def get(self, run_id: str) -> TaskRun | None:
         """One run by id, from the cache if it's finished."""
@@ -327,9 +325,10 @@ def make_handler(app: App, allowed_hosts: set[str]):
                     found = app.envs.runs(target).backend.pool_status(app.project.pools)
                     self._json(HTTPStatus.OK, {"pools": {name: _pool_status_json(s) for name, s in found.items()}})
                 elif url.path == "/api/runs":
-                    since = _parse_since(query.get("since", [None])[0])
+                    since = _parse_time(query["since"][0]) if "since" in query else utcnow() - DEFAULT_SINCE
+                    until = _parse_time(query["until"][0]) if "until" in query else None
                     limit = min(int(query.get("limit", [DEFAULT_LIMIT])[0]), MAX_LIMIT)
-                    runs = app.envs.runs(target).recent(since, limit)
+                    runs = app.envs.runs(target).recent(since, until, limit)
                     self._json(HTTPStatus.OK, {"runs": [_run_json(run) for run in runs], "limit": limit})
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "Not found."})

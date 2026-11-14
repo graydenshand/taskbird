@@ -347,15 +347,23 @@ def _parse_duration(value: str | None, param=None, bare_seconds: bool = False) -
 
 def _parse_since(ctx, param, value: str | None) -> datetime:
     """--since: a duration before now, or a date or time (local, unless it gives an offset)."""
-    if value is None:
-        return utcnow() - DEFAULT_SINCE
+    return utcnow() - DEFAULT_SINCE if value is None else _parse_time(value, param)
+
+
+def _parse_until(ctx, param, value: str | None) -> datetime | None:
+    """--until: like --since; none for up to now."""
+    return None if value is None else _parse_time(value, param)
+
+
+def _parse_time(value: str, param) -> datetime:
+    """A duration before now, or a date or time (local, unless it gives an offset)."""
     if DURATION.fullmatch(value.strip()):
         return utcnow() - _parse_duration(value, param)
     try:
         when = datetime.fromisoformat(value)
     except ValueError:
         raise click.BadParameter(
-            f"expected a duration such as 12h or 7d, or a date or time such as 2026-11-01, got {value!r}"
+            f"expected a duration such as 12h or 7d, or a date or time such as 2026-11-01, got {value!r}", param=param
         ) from None
     return when if when.tzinfo is not None else when.astimezone()
 
@@ -399,11 +407,23 @@ def _duration(run: TaskRun) -> str:
     metavar="WHEN",
     help="Only runs queued since then: a duration before now, e.g. 12h or 7d, or a date or time. 1d by default.",
 )
+@click.option(
+    "--until",
+    callback=_parse_until,
+    metavar="WHEN",
+    help="Only runs queued before then, like --since. Up to now by default.",
+)
 @click.option("--limit", default=20, show_default=True, type=click.IntRange(min=1), help="At most this many runs.")
 @click.option("--json", "as_json", is_flag=True, help="Print the runs as a JSON array, for scripts.")
 @click.pass_context
 def runs(
-    ctx: click.Context, task_ref: str | None, statuses: tuple[str, ...], since: datetime, limit: int, as_json: bool
+    ctx: click.Context,
+    task_ref: str | None,
+    statuses: tuple[str, ...],
+    since: datetime,
+    until: datetime | None,
+    limit: int,
+    as_json: bool,
 ):
     """List recent runs, newest first, or look one up with `runs show`."""
     if ctx.invoked_subcommand is not None:
@@ -414,6 +434,7 @@ def runs(
         found = find_runs(
             project.backend.run_store,
             since,
+            until=until,
             pool=pool_name,
             task=task_name,
             statuses={Status(s) for s in statuses},
@@ -425,7 +446,8 @@ def runs(
         click.echo(json.dumps([_run_json(run) for run in found], indent=2))
         return
     if not found:
-        click.echo(f"No runs on {project.target.name} since {_when(since)}.", err=True)
+        until_text = f" until {_when(until)}" if until else ""
+        click.echo(f"No runs on {project.target.name} since {_when(since)}{until_text}.", err=True)
         return
     rows = [("RUN", "TASK", "STATUS", "QUEUED", "DURATION")]
     for run in found:

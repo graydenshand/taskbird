@@ -46,19 +46,20 @@ def find_runs(
     run_store: RunStore,
     since: datetime,
     *,
+    until: datetime | None = None,
     pool: str | None = None,
     task: str | None = None,
     statuses: Collection[Status] | None = None,
     limit: int | None = None,
     get: Callable[[str], TaskRun | None] | None = None,
 ) -> list[TaskRun]:
-    """Runs created at or after `since`, newest first: up to `limit` of those in `pool`, of `task` and with
+    """Runs created at or after `since` and before `until` (if given), newest first: up to `limit` of those in `pool`, of `task` and with
     one of `statuses`, where given.
 
     Records are read with `get` (the store's by default), e.g. to read cached ones.
     """
     get = get or run_store.get
-    ids = run_store.list_ids(since)[::-1]
+    ids = run_store.list_ids(since, until)[::-1]
     filtered = pool is not None or task is not None or statuses
     if not filtered and limit is not None:
         ids = ids[:limit]
@@ -166,6 +167,7 @@ def runs(
     *,
     status: Status | str | Collection[Status | str] | None = None,
     since: datetime | timedelta = DEFAULT_SINCE,
+    until: datetime | timedelta | None = None,
     limit: int | None = DEFAULT_LIMIT,
 ) -> list[TaskRun]:
     """Recent runs, newest first.
@@ -173,6 +175,7 @@ def runs(
     - task: only runs of this task: a task function, or its name as "<pool>.<task>"
     - status: only runs with this status, or one of these
     - since: only runs created since then: a datetime, or a timedelta before now. The last day by default
+    - until: only runs created before then: a datetime, or a timedelta before now. Up to now by default
     - limit: at most this many; None for all of them
 
     ```python
@@ -185,13 +188,20 @@ def runs(
     statuses = None
     if status is not None:
         statuses = {Status(s) for s in ([status] if isinstance(status, str) else status)}
-    if isinstance(since, timedelta):
-        since = utcnow() - since
-    elif since.tzinfo is None:
-        raise ValueError("since must be timezone-aware, e.g. datetime(2026, 11, 1, tzinfo=UTC), or a timedelta.")
+    since = _when("since", since)
+    until = None if until is None else _when("until", until)
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be 1 or more, or None, got {limit!r}.")
-    return find_runs(_store(), since, pool=pool_name, task=task_name, statuses=statuses, limit=limit)
+    return find_runs(_store(), since, until=until, pool=pool_name, task=task_name, statuses=statuses, limit=limit)
+
+
+def _when(name: str, when: datetime | timedelta) -> datetime:
+    """`runs()`'s `since` or `until`: a timezone-aware datetime, or a timedelta before now."""
+    if isinstance(when, timedelta):
+        return utcnow() - when
+    if when.tzinfo is None:
+        raise ValueError(f"{name} must be timezone-aware, e.g. datetime(2026, 11, 1, tzinfo=UTC), or a timedelta.")
+    return when
 
 
 def _task_ref(task: Callable | str) -> tuple[str, str]:

@@ -11,6 +11,7 @@ import taskbird
 from taskbird import Status
 from taskbird._enqueue import _project_backend
 from taskbird._history import wait_for
+from taskbird._runs import run_id_time
 from taskbird._scheduler import enqueue
 from taskbird._worker import Worker
 
@@ -188,6 +189,8 @@ def test_runs_filters_newest_first(project, pools, drain):
 
     with pytest.raises(ValueError, match="timezone-aware"):
         taskbird.runs(since=datetime(2026, 1, 1))
+    with pytest.raises(ValueError, match="until must be timezone-aware"):
+        taskbird.runs(until=datetime(2026, 1, 1))
     with pytest.raises(ValueError, match="takes a task function"):
         taskbird.runs(print)
     with pytest.raises(ValueError):
@@ -211,3 +214,52 @@ def test_inside_a_task_it_uses_the_workers_target(pools, backend, drain):
     drain()
 
     assert seen == [Status.QUEUED, ["child", "parent"]]
+
+
+def test_runs_until_a_time(project, pools):
+    pool = taskbird.Pool("etl")
+
+    @pool.task()
+    def ingest(): ...
+
+    runs = []
+    for _ in range(3):
+        runs.append(taskbird.enqueue(ingest))
+        time.sleep(0.005)  # a millisecond apart at least, so each has its own time
+    a, b, c = runs
+
+    def ids(found):
+        return [run.run_id for run in found]
+
+    # Run ids sort by when they were created (to the millisecond), so a window can end before any run
+    assert ids(taskbird.runs(until=run_id_time(c.run_id))) == [b.run_id, a.run_id]
+    assert ids(taskbird.runs(since=run_id_time(b.run_id), until=run_id_time(c.run_id))) == [b.run_id]
+    assert taskbird.runs(until=timedelta(minutes=1)) == []
+
+
+def test_s3_listing_stops_at_until():
+    from taskbird._backend.aws import RUNS_PREFIX, S3RunStore
+    from taskbird._runs import TaskRun, utcnow
+
+    runs = []
+    for _ in range(3):
+        runs.append(TaskRun.new("etl", "ingest", utcnow()).run_id)
+        time.sleep(0.005)
+    pages_read = []
+
+    class Paginator:
+        def paginate(self, Bucket, Prefix, StartAfter):  # noqa: N803
+            for i, run_id in enumerate(runs):
+                if RUNS_PREFIX + run_id > StartAfter:
+                    pages_read.append(i)
+                    yield {"Contents": [{"Key": f"{RUNS_PREFIX}{run_id}.json"}]}
+
+    class S3:
+        def get_paginator(self, name):
+            return Paginator()
+
+    store = S3RunStore(S3(), "bucket")
+
+    assert store.list_ids(run_id_time(runs[0]), until=run_id_time(runs[1])) == [runs[0]]
+    assert pages_read == [0, 1]  # not the third: listing stops at the first run past `until`
+    assert store.list_ids(run_id_time(runs[1])) == runs[1:]
