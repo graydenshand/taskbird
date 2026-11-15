@@ -1,6 +1,9 @@
 # taskbird
 
-Taskbird provides a simple and affordable way to run Python tasks in the cloud. Built on serverless technologies, you pay only for what you use, with a low monthly overhead.
+Taskbird provides a simple and affordable way to run Python tasks in the cloud. You write tasks as Python functions,
+run them on your machine while you work on them, and deploy them to your own AWS account with one command. It's built on
+serverless services (Fargate, SQS, Lambda and S3), so you pay only for what you use, and an idle deployment costs
+[about $1.50 a month](#what-it-costs).
 
 Use cases:
 
@@ -8,56 +11,138 @@ Use cases:
 - Async web: offload long running work from a web server
 - Resource heavy tasks: a remote environment for tasks too large for your PC
 
-## Install
+## Requirements
+
+- Python 3.11 or newer.
+- To deploy:
+  - Docker, running. `deploy` builds your project into an image, for your machine's architecture (ARM on Apple
+    Silicon).
+  - AWS credentials that can create the deployment's resources: a CloudFormation stack with IAM roles, ECS, ECR, Lambda,
+    S3, SQS, EventBridge, CloudWatch and SSM. An administrator, in practice.
+  - A default VPC in the region, or [subnets you choose](#deploying-to-aws).
+  - A `uv.lock`, which the image is built from. If you use pip or Poetry instead of [uv](https://docs.astral.sh/uv/),
+    run `uv lock` once, or [bring your own Dockerfile](#using-your-own-dockerfile).
+
+Nothing else is needed to run tasks locally.
+
+## Quickstart
+
+This makes a project with one task, runs it locally, and then deploys it. It uses uv; the [`example/`](example)
+directory is the same project, ready made.
 
 ```sh
-pip install taskbird
+uv init --package hello && cd hello
+uv add taskbird
 ```
 
-or `uv add taskbird`. taskbird needs Python 3.11 or newer.
+Write a task in `src/hello/tasks.py`:
+
+```python
+import taskbird
+
+pool = taskbird.Pool("default")
+
+
+@pool.task(schedule="*/5 * * * *")  # every 5 minutes
+def hello():
+    print("Hello from taskbird")
+```
+
+and tell taskbird where it is, in `pyproject.toml`:
+
+```toml
+[tool.taskbird]
+app = "hello.tasks"
+```
+
+Run it locally:
+
+```sh
+uv run taskbird tasks                    # default.hello  */5 * * * * (UTC)
+uv run taskbird start --with-scheduler   # a worker, and a scheduler that queues hello every 5 minutes
+```
+
+In another terminal, queue a run straight away, and look at it:
+
+```sh
+uv run taskbird enqueue hello
+uv run taskbird ui                       # opens the run history in your browser
+```
+
+To deploy, add a target to `pyproject.toml`:
+
+```toml
+[tool.taskbird.targets.prod]
+backend = "aws"
+```
+
+and deploy it, with Docker running and your AWS credentials set (e.g. `AWS_PROFILE`):
+
+```sh
+uv run taskbird --target prod deploy     # takes a few minutes the first time
+uv run taskbird --target prod ui         # the deployment's runs, every 5 minutes
+```
+
+`hello` now runs every 5 minutes on AWS, whether your machine is on or not. The pool scales to zero when it's idle,
+so a run can take a minute or two to start while a worker starts up. When you're done, `uv run taskbird --target prod destroy` deletes everything.
+
+From here, [Tasks](#tasks) covers schedules, and [Deploying to AWS](#deploying-to-aws) sizes pools and gives them
+access to your other AWS resources.
 
 ## How it works
 
 ### Pools
 
-A taskbird `Pool` is an autoscaling worker group that consumes tasks from a queue. You can select the minimum and maximum number of workers, and the CPU/Memory each worker uses.
+A taskbird `Pool` is an autoscaling worker group that consumes tasks from a queue. You can select the minimum and
+maximum number of workers, and the CPU/Memory each worker uses.
 
 ```python
 import taskbird
 
-default = taskbird.Pool("default")
+pool = taskbird.Pool("default")
 big = taskbird.Pool("big", cpu=16, memory=64, min_workers=0, max_workers=10)
 ```
+
+By default a pool has workers with 0.25 vCPU and 0.5 GB of memory, and scales between 0 and 1 of them.
 
 ### Tasks
 
 Tasks are python functions that run on a Pool.
 
 ```python
+from datetime import datetime, timedelta
 
-default = taskbird.Pool("default")
+import taskbird
+
+pool = taskbird.Pool("default")
+
+
 # Run on a cron schedule: weekdays at 9am New York time
-@default.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
+@pool.task(schedule="0 9 * * MON-FRI", tz="America/New_York")
 def standup_reminder():
     print("Standup in 15 minutes")
 
+
 # Run on an interval
-@default.task(schedule=timedelta(hours=1))
+@pool.task(schedule=timedelta(hours=1))
 def ping():
     print("ping")
 
+
 # Run after another task
-@default.task(run_after=ping)
+@pool.task(run_after=ping)
 def pong():
     print("pong")
 
+
 # Run once at a specific time
-@default.task(schedule=datetime(2028, 1, 1, 0, 0), tz="Europe/London")
+@pool.task(schedule=datetime(2028, 1, 1, 0, 0), tz="Europe/London")
 def happy_new_year():
     print("Happy new year!")
 
+
 # Manual triggers only, can take inputs
-@default.task()
+@pool.task()
 def manual_only(file: str):
     with open(file, "r") as f:
         print(f.read())
@@ -86,17 +171,17 @@ Two settings change this:
 
 ```python
 # Up to 3 at once; scheduled runs past that are skipped
-@etl.task(schedule="*/5 * * * *", max_active=3)
+@pool.task(schedule="*/5 * * * *", max_active=3)
 def poll_inbox(): ...
 
 
 # Every hour gets a run, one at a time, even if they fall behind
-@etl.task(schedule="@hourly", on_max_active="queue")
+@pool.task(schedule="@hourly", on_max_active="queue")
 def append_events(): ...
 
 
 # Fanned out with taskbird.enqueue(), but no more than 4 at once, to go easy on the API
-@etl.task(max_active=4)
+@pool.task(max_active=4)
 def transcribe(video_id: str): ...
 ```
 
@@ -141,15 +226,17 @@ backend = "aws"
 ```
 
 ```sh
-taskbird --taret prod deploy
+taskbird --target prod deploy
 ```
 
 You can also configure environment variables for the workers.
 
 ```sh
 taskbird --target prod env set DATABASE_URL
-taskbird --target prod env set ENVIRONMENT --plain prod
+taskbird --target prod env set --plain ENVIRONMENT prod
 ```
+
+See [Targets](#targets) and [Deploying to AWS](#deploying-to-aws) for the details.
 
 ### UI
 
@@ -159,14 +246,17 @@ Use the built in user interface to view run history and manage the project.
 taskbird ui
 ```
 
+It serves a page on localhost that lists recent runs, shows their logs, errors and attachments, queues and cancels
+runs, sets environment variables, and switches between targets. Nothing extra is deployed for it: for a deployment,
+it uses your own AWS credentials.
+
 Under each pool, the UI shows what it's doing right now: its running workers (and any autoscaling is starting or
 stopping), and its queued and in progress runs. Locally, only the queue is counted. For a deployed pool, the
 "metrics" link opens its ECS service in the AWS console, which graphs its history.
 
 The time window picks which runs to list: a preset from the last hour to the last 30 days, or "Custom…" from a date
-and time up to now, or, after clicking "now", to another time. The page's URL keeps it, e.g. `?window=7d`, so a view can be
-bookmarked or shared. Up to 200 runs
-load at first; for a busy window, "Show more" loads more, up to 1,000.
+and time up to now, or, after clicking "now", to another time. The page's URL keeps it, e.g. `?window=7d`, so a view
+can be bookmarked or shared. Up to 200 runs load at first; for a busy window, "Show more" loads more, up to 1,000.
 
 The "Find run id" box filters the list to runs whose id contains what you type. A whole id (or a pasted line
 containing one, such as a [failure alert](#failure-alerts)) finds that run from any time, not just the window shown,
@@ -174,9 +264,10 @@ and opens it. `taskbird ui --run <run_id>` opens the UI on that run.
 
 For deployed runs, the UI shows an estimated cost: the run's duration at its worker's Fargate price, based on the
 pool's `cpu`, `memory` and `disk` and us-east-1 on-demand rates. The total for the runs on screen appears next to the
-run counts. It leaves out time workers spend idle (e.g. with `min_workers >= 1`), the scheduler Lambda, S3, SQS and
-CloudWatch. Every AWS resource is tagged `taskbird:project`, and pool services `taskbird:pool`, so activating those
-tags as cost allocation tags in the Billing console gives you actual costs in Cost Explorer.
+run counts. It leaves out time workers spend idle (e.g. with `min_workers >= 1`) and the deployment's fixed costs
+(see [What it costs](#what-it-costs)). Every AWS resource is tagged `taskbird:project`, and pool services
+`taskbird:pool`, so activating those tags as cost allocation tags in the Billing console gives you actual costs in
+Cost Explorer.
 
 ### Enqueue runs externally
 
@@ -185,6 +276,8 @@ taskbird enqueue happy_new_year
 taskbird enqueue ingest --input path=data/2026-11.csv  # with inputs
 taskbird enqueue ingest --wait --timeout 30m           # wait for it, e.g. in CI
 ```
+
+Name a task as `<pool>.<task>`, or just `<task>` if only one pool has a task by that name.
 
 With `--wait`, `enqueue` waits for the run to finish, and for its [retries](#retries) if it fails and has any left,
 then exits 0 if it succeeded and 1 if it failed, was cancelled, or is still going after `--timeout`.
@@ -393,6 +486,23 @@ as SecureStrings, the rest as Strings. Standard parameters are free. Workers
 can read them, and the scheduler can't. They can be set before the first
 deploy, and `taskbird destroy` deletes them.
 
+## When things go wrong
+
+What taskbird does when a run doesn't go to plan, and where to read more:
+
+| What happens                                                    | What taskbird does                                                                                       | See                                                    |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| The task raises an exception                                    | The run fails, with the traceback as its `error`. It's retried if the task has `retries`.                | [Retries](#retries)                                    |
+| The task runs too long                                          | It's stopped after its `timeout` (12 hours by default) and fails.                                        | [Timeouts and cancelling](#timeouts-and-cancelling)    |
+| The worker runs out of memory, crashes, or its host fails       | The run is marked failed, with the reason, within a few minutes, and retried if it has retries left.     | [When a worker dies](#when-a-worker-dies)              |
+| A scheduled run comes due while the last one is still going     | It's skipped, unless the task allows more at once or asks for every run to be queued.                    | [How many runs at once](#how-many-runs-at-once)        |
+| The scheduler misses several times                              | Only the latest one runs.                                                                                | [Tasks](#tasks)                                        |
+| A run fails for good                                            | The task's or pool's `failure_handler` is called, so you can send an alert.                              | [Failure alerts](#failure-alerts)                      |
+| You want to stop a run                                          | `taskbird cancel <run_id>`, or Cancel run in the UI. Cancelled runs aren't retried.                      | [Timeouts and cancelling](#timeouts-and-cancelling)    |
+
+Every failed run keeps its error and its log, so `taskbird runs --status failed` and `taskbird logs <run_id>` show
+what went wrong (see [Monitoring](#monitoring)).
+
 ## Retries
 
 A run that raises an exception fails, and by default stays failed. To try
@@ -402,7 +512,7 @@ again, give the task (or its pool, for all its tasks) `retries`:
 from datetime import timedelta
 
 
-@etl.task(schedule="@hourly", retries=3, retry_delay=timedelta(minutes=1), retry_backoff=2.0)
+@pool.task(schedule="@hourly", retries=3, retry_delay=timedelta(minutes=1), retry_backoff=2.0)
 def sync_crm(): ...
 ```
 
@@ -559,10 +669,7 @@ taskbird runs --json | jq -r '.[] | select(.status == "failed") | .run_id'
 
 A running task's output is saved every 5 seconds, so `logs -f` runs up to that far behind it.
 
-`taskbird ui`:
-
-serves a page on localhost that lists recent runs, shows their errors, and can
-queue a task outside its schedule, and switch between targets. Nothing extra is deployed for it.
+See [UI](#ui) for what `taskbird ui` shows.
 
 ## Targets
 
@@ -655,6 +762,29 @@ subnets = ["subnet-0123...", "subnet-4567..."]
 assign_public_ip = false  # private subnets need a NAT gateway or VPC endpoints
 ```
 
+### Using your own Dockerfile
+
+By default, `deploy` builds the image itself: your project and its locked dependencies, installed with uv from
+`uv.lock` on `python:<version>-slim` (the version in `.python-version`, else the one you're running). For anything
+else, such as system packages, pip or Poetry, point `dockerfile` at your own, relative to `pyproject.toml`:
+
+```toml
+[tool.taskbird]
+app = "myproject.tasks"
+dockerfile = "Dockerfile"
+```
+
+The image is built from the project's directory, and both the workers and the scheduler run `python -m taskbird` in
+it, so it needs taskbird and your project's dependencies installed, and your project, including `pyproject.toml`, in
+its working directory. For example, with pip:
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+COPY . .
+RUN pip install --no-cache-dir .
+```
+
 ## Run history retention
 
 By default, run history is kept forever. To delete old runs from a deployment, set how many days to keep them,
@@ -681,6 +811,64 @@ CloudWatch logs of workers and the scheduler after 30 days, dead letter queue me
 uploads a worker didn't finish after 7.
 
 Retention doesn't apply locally: `local` run history stays under `.taskbird/` until you delete it.
+
+## What it costs
+
+A deployment costs two things: a small fixed amount for being there, and the Fargate time its workers run for.
+
+**Idle**, with every pool at `min_workers=0` (the default), a deployment with one pool costs about **$1.50 a month**
+at us-east-1 prices, before the AWS free tier, which covers some of it:
+
+| What                                                                           | About, per month                       |
+| ------------------------------------------------------------------------------ | -------------------------------------- |
+| The scheduler Lambda, run by EventBridge every minute (43,200 runs, 1 GB)      | $0.30, or nothing within the free tier |
+| S3 requests: the scheduler reads and writes its state, and checks for workers  | $0.45                                  |
+| CloudWatch alarms that scale the pool: 2, of 3 metrics each                    | $0.60 per pool                         |
+| ECR storage for the image (the last 10 are kept, sharing their layers)         | $0.10 per GB                           |
+| SQS requests, CloudWatch logs, S3 storage                                      | a few cents                            |
+| The EventBridge rule, and environment variables (standard SSM parameters)      | free                                   |
+
+Each other pool adds about $0.60, for its alarms, and a pool with `min_workers` equal to `max_workers` has none. Queueing
+runs on an autoscaled pool also publishes a CloudWatch metric, billed for the hours it's published in: up to $0.30 a
+month per pool, if runs are queued every hour.
+
+**Running**, a worker costs its Fargate price while it runs: for the default 0.25 vCPU and 0.5 GB, about $0.01 an
+hour on ARM and $0.012 on x86, plus $0.005 an hour for its public IPv4 address. With `min_workers=0`, a worker starts
+when runs are queued and stops once its pool has been idle for `idle_timeout` (5 minutes by default), so a run of a
+few seconds costs a few minutes of a worker. `taskbird ui` shows each run's [estimated cost](#ui).
+
+**`min_workers=1`** keeps a worker running all the time, so runs start straight away. For the default size, that's
+about **$11 a month** on ARM (the image is built for your machine, so ARM if you deploy from Apple Silicon) or $13 on
+x86, including its IPv4 address. Bigger workers cost proportionally more. Private subnets avoid the IPv4 charge, but
+a NAT gateway costs more than it saves.
+
+These are estimates from AWS's published us-east-1 prices, which change from time to time and are a little higher in
+most other regions. Tag-based cost allocation (see [UI](#ui)) gives you the real numbers.
+
+## Compared to other tools
+
+taskbird is for a Python project that needs to run some tasks, on a schedule or on demand, without running a
+server for it. Some alternatives:
+
+- **Airflow** (or Dagster, Prefect) orchestrates pipelines of many steps, with a scheduler, web server and database
+  that run all the time, whether hosted for you or not. Its own advice is to run heavy work elsewhere, e.g. on ECS,
+  so you deploy that and the DAGs that call it separately. taskbird runs your functions where they're defined, with
+  nothing running while they're idle, but it has no DAGs: a task can only follow another with
+  [`run_after`](#when-to-use-run_after).
+- **Celery** is a task queue with workers, and Celery beat for schedules. It supports many brokers, but deploying
+  the broker, workers and beat, and scaling them, is up to you, and there's no UI of its own (Flower is separate).
+- **RQ** is a simpler task queue with a friendly API, but it needs Redis, and like Celery, it leaves deployment and
+  scaling to you.
+- **Lambda and EventBridge** run a function on a schedule for almost nothing, but a run can last at most 15 minutes,
+  with 10 GB of memory, and you package, deploy and monitor each function yourself. taskbird's runs can be as long
+  and as big as Fargate allows, and they share one project, deploy, run history and UI.
+
+taskbird isn't a good fit if you need:
+
+- Runs to start within seconds on a pool scaled to zero: a worker takes a minute or two to start. `min_workers=1`
+  avoids that, at a cost.
+- Schedules finer than a minute: the scheduler on AWS runs once a minute.
+- A cloud other than AWS.
 
 ## License
 
