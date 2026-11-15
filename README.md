@@ -8,6 +8,14 @@ Use cases:
 - Async web: offload long running work from a web server
 - Resource heavy tasks: a remote environment for tasks too large for your PC
 
+## Install
+
+```sh
+pip install taskbird
+```
+
+or `uv add taskbird`. taskbird needs Python 3.11 or newer.
+
 ## How it works
 
 ### Pools
@@ -673,3 +681,7 @@ CloudWatch logs of workers and the scheduler after 30 days, dead letter queue me
 uploads a worker didn't finish after 7.
 
 Retention doesn't apply locally: `local` run history stays under `.taskbird/` until you delete it.
+
+## License
+
+MIT. See [LICENSE](LICENSE). To work on taskbird itself, see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,14 +1,39 @@
 [project]
 name = "taskbird"
 version = "0.1.0"
-description = "Lightweight python orchestration"
+description = "A simple, affordable way to run Python tasks in the cloud, on serverless infrastructure"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Grayden" }]
 requires-python = ">=3.11"
-dependencies = [
-    "boto3>=1.43.118",
-    "click>=8.5.0",
-    "tzdata>=2026.6",
+keywords = ["tasks", "orchestration", "scheduler", "cron", "queue", "serverless", "aws", "ecs", "fargate", "data pipelines"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Distributed Computing",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+# The lowest versions taskbird works with, so it fits alongside other pins. CI tests against these.
+dependencies = [
+    "boto3>=1.26.0",
+    "click>=8.1.0",
+    "tzdata>=2022.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/graydenshand/taskbird"
+Repository = "https://github.com/graydenshand/taskbird"
+Issues = "https://github.com/graydenshand/taskbird/issues"
+Changelog = "https://github.com/graydenshand/taskbird/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14"]
@@ -17,6 +42,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "ruff>=0.17.0",
 ]
 
 [project.scripts]
@@ -26,6 +52,8 @@ taskbird = "taskbird.cli:cli"
 line-length = 120
 # The oldest Python in requires-python, so newer syntax is caught
 target-version = "py311"
+# Code blocks in the docs are laid out for reading, not to PEP 8
+extend-exclude = ["*.md"]
 
 [tool.uv.workspace]
 members = [

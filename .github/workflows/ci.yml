@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        resolution: [locked]
+        include:
+          # The oldest dependencies pyproject.toml allows, on the oldest Python, so the lower bounds stay true
+          - python: "3.11"
+            resolution: lowest-direct
+    name: test (${{ matrix.python }}, ${{ matrix.resolution }})
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: pytest
+        if: matrix.resolution == 'locked'
+        run: uv run --frozen pytest
+      - name: pytest (lowest dependencies)
+        if: matrix.resolution == 'lowest-direct'
+        run: uv run --resolution lowest-direct --isolated --with-editable . pytest

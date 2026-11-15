@@ -248,7 +248,7 @@ def test_s3_listing_stops_at_until():
     pages_read = []
 
     class Paginator:
-        def paginate(self, Bucket, Prefix, StartAfter):  # noqa: N803
+        def paginate(self, Bucket, Prefix, StartAfter):
             for i, run_id in enumerate(runs):
                 if RUNS_PREFIX + run_id > StartAfter:
                     pages_read.append(i)
