@@ -190,3 +190,14 @@ def test_retention_never_touches_scheduler_state():
     kept = (LAST_TICK_KEY, OPEN_PREFIX, SLOTS_PREFIX, HEARTBEATS_PREFIX)
     for prefix in (*RETENTION_PREFIXES, ATTACHMENTS_PREFIX):
         assert not any(key.startswith(prefix) for key in kept)
+
+
+def test_eventbridge_rules_in_the_account_can_enqueue(pools):
+    taskbird.Pool("default")
+    template = build(pools)
+
+    permission = template["Resources"]["EnqueuePermission"]["Properties"]
+    assert permission["FunctionName"] == {"Ref": "SchedulerFunction"}
+    assert permission["Principal"] == "events.amazonaws.com"
+    assert permission["SourceAccount"] == {"Ref": "AWS::AccountId"}
+    assert template["Outputs"]["EnqueueFunctionArn"] == {"Value": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}}

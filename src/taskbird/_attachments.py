@@ -76,3 +76,22 @@ def attach(source: str | os.PathLike | bytes | BinaryIO, name: str | None = None
     else:
         raise TypeError(f"Can't attach {type(source).__name__}: pass a path, bytes or a binary file object.")
     return name
+
+
+def read_attachment(run, name: str) -> bytes | None:
+    """The contents of a file attached to a run (a TaskRun or a run id); None if it has none by that name.
+
+    Like `taskbird.get_run()`, it reads from the worker's target inside a task, and from the project's elsewhere.
+
+    ```python
+    last = taskbird.runs(daily_report, status="succeeded", since=None, limit=1)
+    previous = taskbird.read_attachment(last[0], "report.csv") if last else None
+    ```
+    """
+    from taskbird._history import _run_id, _store
+
+    f = _store().open_attachment(_run_id(run), check_attachment_name(name))
+    if f is None:
+        return None
+    with f:
+        return f.read()

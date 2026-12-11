@@ -87,3 +87,44 @@ def test_outside_a_worker_it_queues_on_the_projects_target(pools, tmp_path, monk
     store = LocalBackend(tmp_path / ".taskbird").run_store
     assert store.list_ids(datetime.fromtimestamp(0, UTC)) == [run.run_id]
     assert store.get(run.run_id).triggered_by is None
+
+
+def test_the_scheduler_lambda_queues_runs_from_enqueue_events(pools, backend, drain, all_runs):
+    from taskbird._backend.aws import scheduler_handler
+
+    received = []
+    pool = taskbird.Pool("default")
+
+    @pool.task()
+    def reply(key: str):
+        received.append(key)
+
+    handler = scheduler_handler(backend, pools)
+    result = handler({"taskbird": "enqueue", "task": "default.reply", "inputs": {"key": "inbox/1"}})
+    drain()
+
+    [run] = all_runs()
+    assert result == {"queued": [run.run_id]}
+    assert received == ["inbox/1"]
+
+
+@pytest.mark.parametrize(
+    ("event", "error"),
+    [
+        ({"taskbird": "enqueue", "task": "default.missing"}, LookupError),
+        ({"taskbird": "enqueue", "task": "default.reply", "inputs": {"nope": 1}}, taskbird.InputError),
+        ({"taskbird": "dequeue", "task": "default.reply"}, ValueError),
+        ({"taskbird": "enqueue", "task": "default.reply", "input": {}}, ValueError),
+    ],
+)
+def test_bad_enqueue_events_fail_the_invocation(pools, backend, all_runs, event, error):
+    from taskbird._backend.aws import scheduler_handler
+
+    pool = taskbird.Pool("default")
+
+    @pool.task()
+    def reply(key: str): ...
+
+    with pytest.raises(error):
+        scheduler_handler(backend, pools)(event)
+    assert all_runs() == []

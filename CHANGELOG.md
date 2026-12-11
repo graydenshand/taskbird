@@ -5,6 +5,11 @@ and taskbird uses [semantic versioning](https://semver.org/) (while it's 0.x, a 
 
 ## [Unreleased]
 
+- `taskbird.read_attachment()`: read a file attached to a run, e.g. an earlier run of the same task.
+- `taskbird.runs(since=None)` looks through all run history.
+- On AWS, other services can queue runs by invoking the stack's `EnqueueFunctionArn` with an enqueue event, and the
+  account's EventBridge rules may invoke it.
+
 ## [0.1.0] - Unreleased
 
 The first release.

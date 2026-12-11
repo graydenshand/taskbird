@@ -19,7 +19,8 @@ Every container runs the project image with taskbird's own CLI and TASKBIRD_APP,
 TASKBIRD_TARGET, TASKBIRD_STACK and TASKBIRD_BUCKET set:
 
 - Worker (fargate service per pool): `python -m taskbird worker --pool <name>`
-- Scheduler (lambda): `python -m taskbird lambda-scheduler`, one `Scheduler.tick` per invocation
+- Scheduler (lambda): `python -m taskbird lambda-scheduler`, one `Scheduler.tick` per invocation,
+  or one run queued per enqueue event (see `scheduler_handler`)
 
 The ECR repository lives outside the stack, because the image has to be
 pushed before the stack can reference it. So do environment variables (SSM
@@ -46,6 +47,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -61,7 +63,7 @@ from taskbird._attachments import Attachment
 from taskbird._config import Target
 from taskbird._images import LINUX_AMD64, LINUX_ARM64, Image, build_and_push, docker_login
 from taskbird._runs import Heartbeat, run_id_floor, utcnow
-from taskbird._scheduler import Scheduler
+from taskbird._scheduler import Scheduler, enqueue, find_task
 from taskbird._source import source_fingerprint
 from taskbird._watchdog import Watchdog
 
@@ -701,14 +703,23 @@ def serve_lambda(handler):
 
 
 def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
-    """Run one scheduler tick, and one watchdog tick, per Lambda invocation.
+    serve_lambda(scheduler_handler(backend, pools))
 
-    With the target's `schedules` off, only the watchdog runs.
+
+def scheduler_handler(backend: Backend, pools: list[Pool]) -> Callable[[dict], dict]:
+    """The scheduler Lambda's handler.
+
+    An enqueue event, `{"taskbird": "enqueue", "task": "<pool>.<task>", "inputs": {...}}`, queues
+    one run: it's how other AWS services, such as EventBridge rules, start tasks. Any other event
+    (EventBridge's every-minute tick) runs one scheduler tick and one watchdog tick; with the
+    target's `schedules` off, only the watchdog's.
     """
     watchdog = Watchdog(backend, [pool.pool_name for pool in pools])
     schedules = os.environ.get("TASKBIRD_SCHEDULES", "1") == "1"
 
     def handler(event):
+        if isinstance(event, dict) and "taskbird" in event:
+            return handle_enqueue(event)
         now = utcnow()
         # Whatever the scheduler does: it's how lost runs are found
         try:
@@ -728,7 +739,16 @@ def serve_lambda_scheduler(backend: AWSBackend, pools: list[Pool]):
                 backend.wake(pool, queued)
         return {"queued": [run.run_id for run in runs]}
 
-    serve_lambda(handler)
+    def handle_enqueue(event: dict) -> dict:
+        # Raises on a bad event, so the invocation fails and its caller can retry or dead-letter it
+        if event["taskbird"] != "enqueue" or set(event) - {"taskbird", "task", "inputs"}:
+            raise ValueError(f"Expected {{'taskbird': 'enqueue', 'task': ..., 'inputs': ...}}, got {event!r}.")
+        pool, task = find_task(pools, event["task"])
+        run = enqueue(backend, pool, task.name, inputs=event.get("inputs"))
+        print(f"Queued {run.pool}/{run.task} as {run.run_id}")
+        return {"queued": [run.run_id]}
+
+    return handler
 
 
 # Deployment
@@ -1473,6 +1493,16 @@ def build_template(
                 "SourceArn": {"Fn::GetAtt": ["SchedulerRule", "Arn"]},
             },
         },
+        # The account's own EventBridge rules can queue runs with enqueue events
+        "EnqueuePermission": {
+            "Type": "AWS::Lambda::Permission",
+            "Properties": {
+                "Action": "lambda:InvokeFunction",
+                "FunctionName": {"Ref": "SchedulerFunction"},
+                "Principal": "events.amazonaws.com",
+                "SourceAccount": {"Ref": "AWS::AccountId"},
+            },
+        },
     }
     for pool in pools:
         pool_permissions = (permissions or {}).get(pool.pool_name, Permissions())
@@ -1483,6 +1513,8 @@ def build_template(
         "Resources": resources,
         "Outputs": {
             "Bucket": {"Value": {"Ref": "Bucket"}},
+            # Invoke with an enqueue event to queue a run from elsewhere in AWS
+            "EnqueueFunctionArn": {"Value": {"Fn::GetAtt": ["SchedulerFunction", "Arn"]}},
             # Read back by `taskbird ui` to show what's deployed
             "Image": {"Value": image.uri},
             **({"Source": {"Value": source}} if source else {}),

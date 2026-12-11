@@ -43,7 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
-from ._attachments import attach
+from ._attachments import attach, read_attachment
 from ._enqueue import enqueue
 from ._history import get_log, get_run, runs, wait
 from ._inputs import InputError
@@ -62,6 +62,7 @@ __all__ = [
     "enqueue",
     "get_log",
     "get_run",
+    "read_attachment",
     "runs",
     "wait",
 ]

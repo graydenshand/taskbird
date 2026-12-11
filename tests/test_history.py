@@ -263,3 +263,17 @@ def test_s3_listing_stops_at_until():
     assert store.list_ids(run_id_time(runs[0]), until=run_id_time(runs[1])) == [runs[0]]
     assert pages_read == [0, 1]  # not the third: listing stops at the first run past `until`
     assert store.list_ids(run_id_time(runs[1])) == runs[1:]
+
+
+def test_runs_since_none_finds_all_history(pools, backend, monkeypatch):
+    from taskbird._runs import TaskRun, run_id_floor
+
+    created = datetime(2020, 1, 1, tzinfo=UTC)
+    run = TaskRun.new("default", "report", created)
+    # An id from 2020: uuid7 ids start with their creation time
+    old = replace(run, run_id=run_id_floor(created) + run.run_id[13:])
+    backend.run_store.put(old)
+    monkeypatch.setattr("taskbird._enqueue.current_backend", lambda: backend)
+
+    assert taskbird.runs() == []
+    assert [run.run_id for run in taskbird.runs(since=None)] == [old.run_id]

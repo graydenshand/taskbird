@@ -126,3 +126,14 @@ def test_ui_missing_or_bad_attachment(run_task, ui, name):
     response, _ = ui(f"/api/runs/{run.run_id}/attachments/{name}")
 
     assert response.status == 404
+
+
+def test_read_attachment_from_an_earlier_run(backend, run_task, monkeypatch):
+    first = run_task(lambda: taskbird.attach(b"day one", name="email.html"))
+    monkeypatch.setattr("taskbird._enqueue.current_backend", lambda: backend)
+
+    assert taskbird.read_attachment(first, "email.html") == b"day one"
+    assert taskbird.read_attachment(first.run_id, "email.html") == b"day one"
+    assert taskbird.read_attachment(first, "missing.html") is None
+    with pytest.raises(ValueError):
+        taskbird.read_attachment(first, "../escape")

@@ -282,6 +282,26 @@ Name a task as `<pool>.<task>`, or just `<task>` if only one pool has a task by 
 With `--wait`, `enqueue` waits for the run to finish, and for its [retries](#retries) if it fails and has any left,
 then exits 0 if it succeeded and 1 if it failed, was cancelled, or is still going after `--timeout`.
 
+On AWS, other services can queue runs too. The deployment's `EnqueueFunctionArn` stack output is a Lambda function
+that queues a run when it's invoked with an event like this:
+
+```json
+{"taskbird": "enqueue", "task": "default.ingest", "inputs": {"path": "s3://bucket/2026-11.csv"}}
+```
+
+Your account's EventBridge rules can invoke it, so a rule with an input transformer can start a task when, say, a file
+lands in a bucket:
+
+```json
+{"InputPathsMap": {"key": "$.detail.object.key"},
+ "InputTemplate": "{\"taskbird\": \"enqueue\", \"task\": \"default.ingest\", \"inputs\": {\"path\": <key>}}"}
+```
+
+An event naming an unknown task, or with inputs that don't match it, fails the invocation without queueing anything.
+EventBridge retries a failed invocation for up to a day, so give the rule's target a retry policy and a dead-letter
+queue to keep a bad event from being retried that long. Anything else that can invoke a Lambda function, with
+`lambda:InvokeFunction` on it, can queue runs the same way.
+
 ## When to use `run_after`
 
 `run_after` is for a task that **consumes** another task's output, not for
@@ -361,8 +381,8 @@ if run.status is not taskbird.Status.SUCCEEDED:
 print(taskbird.get_log(run))  # what it printed, as saved so far
 
 # Recent runs, newest first: of a task (a task function, or "<pool>.<task>"), with a status, since a
-# datetime or for a timedelta back from now (a day by default), until one (now by default), and at most
-# `limit` (100 by default)
+# datetime or for a timedelta back from now (a day by default; None for all history), until one (now by
+# default), and at most `limit` (100 by default)
 failed = taskbird.runs(ingest, status="failed", since=timedelta(days=7), limit=20)
 last_week = taskbird.runs(since=timedelta(days=14), until=timedelta(days=7), limit=None)
 ```
@@ -434,6 +454,16 @@ fails is kept, so you can see how far the task got. Attaching the same name agai
 
 Names may use letters, digits, spaces and `._()-`, and can't start with `.`. Locally, attachments are stored under
 `.taskbird/runs/<run_id>.files/`. On AWS they're stored in the deployment's bucket under `attachments/<run_id>/`.
+
+A task can read a file attached to an earlier run, e.g. to build on what its last run made:
+
+```python
+@pool.task(schedule="@daily")
+def listings_report():
+    last = taskbird.runs(listings_report, status="succeeded", since=None, limit=1)
+    previous = taskbird.read_attachment(last[0], "listings.csv") if last else None  # bytes, or None
+    ...
+```
 
 They can also be downloaded from the command line:
 

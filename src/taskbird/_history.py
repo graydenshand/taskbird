@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from taskbird._runs import RUN_ID, Status, TaskRun, run_id_time, utcnow
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from taskbird._backend.abc import RunStore
 
 DEFAULT_SINCE = timedelta(days=1)
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 DEFAULT_LIMIT = 100
 # How often `wait()` reads a run's record, in seconds
 POLL_INTERVAL = 2.0
@@ -166,7 +167,7 @@ def runs(
     task: Callable | str | None = None,
     *,
     status: Status | str | Collection[Status | str] | None = None,
-    since: datetime | timedelta = DEFAULT_SINCE,
+    since: datetime | timedelta | None = DEFAULT_SINCE,
     until: datetime | timedelta | None = None,
     limit: int | None = DEFAULT_LIMIT,
 ) -> list[TaskRun]:
@@ -174,7 +175,8 @@ def runs(
 
     - task: only runs of this task: a task function, or its name as "<pool>.<task>"
     - status: only runs with this status, or one of these
-    - since: only runs created since then: a datetime, or a timedelta before now. The last day by default
+    - since: only runs created since then: a datetime, or a timedelta before now; None for all history. The last
+      day by default
     - until: only runs created before then: a datetime, or a timedelta before now. Up to now by default
     - limit: at most this many; None for all of them
 
@@ -188,7 +190,7 @@ def runs(
     statuses = None
     if status is not None:
         statuses = {Status(s) for s in ([status] if isinstance(status, str) else status)}
-    since = _when("since", since)
+    since = EPOCH if since is None else _when("since", since)
     until = None if until is None else _when("until", until)
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be 1 or more, or None, got {limit!r}.")
